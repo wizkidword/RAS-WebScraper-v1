@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -57,7 +57,7 @@ describe("run-owned artifact resolution", () => {
     const textArtifact = await service.resolve(run.id, "page:page-1:text");
     const escapedArtifact = await service.resolve(run.id, "page:page-1:metadata");
 
-    expect(textArtifact).toMatchObject({ path: pageTextPath, isDirectory: false, canOpen: true });
+    expect(textArtifact).toMatchObject({ path: await realpath(pageTextPath), isDirectory: false, canOpen: true });
     await expect(service.readTextSnippet(run.id, "page:page-1:text", 200)).resolves.toBe("saved page text");
     expect(escapedArtifact).toBeNull();
     await expect(service.resolve("missing-run", "run-root")).resolves.toBeNull();
@@ -105,7 +105,7 @@ describe("run-owned artifact resolution", () => {
 
     const service = new RunArtifactService(async (runId) => (runId === run.id ? run : undefined));
     await expect(service.resolve(run.id, "page:page-special:text")).resolves.toMatchObject({
-      path: pageTextPath,
+      path: await realpath(pageTextPath),
       canOpen: true
     });
   });
@@ -136,7 +136,7 @@ describe("run-owned artifact resolution", () => {
     const service = new RunArtifactService(async (runId) => (runId === historicalRun.id ? historicalRun : undefined));
     await expect(service.getManifest(historicalRun.id)).resolves.toMatchObject({ run: { id: historicalRun.id } });
     await expect(service.resolve(historicalRun.id, "manifest")).resolves.toMatchObject({
-      path: join(runManifests, `${historicalRun.id}.json`)
+      path: await realpath(join(runManifests, `${historicalRun.id}.json`))
     });
   });
 });
