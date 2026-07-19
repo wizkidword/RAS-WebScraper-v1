@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Desktop-first Selenium web scraper with live monitoring and local media capture.",
   "main": "dist-electron/main/main.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wizkidword/RAS-WebScraper-v1.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wizkidword/RAS-WebScraper-v1/issues"
+  },
+  "homepage": "https://github.com/wizkidword/RAS-WebScraper-v1#readme",
   "scripts": {
     "dev": "concurrently -k \"npm:dev:renderer\" \"npm:dev:main\" \"npm:dev:electron\"",
     "dev:renderer": "vite",
@@ -33,7 +41,12 @@
     "electron",
     "selenium",
     "scraper",
-    "desktop"
+    "desktop",
+    "windows",
+    "research",
+    "web-automation",
+    "media-capture",
+    "typescript"
   ],
   "author": "",
   "license": "ISC",
