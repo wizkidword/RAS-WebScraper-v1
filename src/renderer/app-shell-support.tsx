@@ -5,6 +5,8 @@ import type {
   EnrichmentSelection,
   OpenAIBudgetSettings,
   RunCounts,
+  RunHistoryCleanupResult,
+  RunHistoryRetentionSettings,
   ScheduledJob,
   ScrapeJobConfig,
   ScrapeMode,
@@ -14,9 +16,13 @@ import type {
   StoredRun,
   ScheduleExecutionMode
 } from "../shared/types";
+import type { RunArtifactId } from "../shared/run-artifacts";
 import { withScheduleDefaults } from "../shared/schedules";
+import { DEFAULT_TCDB_FAMILY_HARD_PAGE_LIMIT } from "../shared/tcdb-family-policy";
+import { DEFAULT_CLOUD_ENRICHMENT_SETTINGS } from "../shared/cloud-enrichment-privacy";
+import { DEFAULT_URL_RULE_SETTINGS } from "../shared/url-rules";
 
-export type SaveSchedulePayload = Omit<ScheduledJob, "id" | "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt"> & {
+export type SaveSchedulePayload = Omit<ScheduledJob, "id" | "createdAt" | "updatedAt" | "lastRunAt" | "lastSuccessfulRunAt" | "lastFailureAt" | "lastFailureReason" | "nextRunAt" | "lastAttempt" | "retryState"> & {
   id?: string;
 };
 export type CostRange = { low: number; high: number };
@@ -44,7 +50,7 @@ export type TimelineEntry = {
   hasBigChange: boolean;
 };
 export type PageArtifactFilter = "all" | "with-summary" | "with-screenshot";
-export type AssetArtifactFilter = "all" | "images" | "documents" | "audio" | "video" | "enriched" | "saved-only";
+export type AssetArtifactFilter = "all" | "images" | "documents" | "audio" | "video" | "enriched" | "saved-only" | "failed-only";
 export type AssetDisplayMode = "list" | "gallery";
 export type ArtifactPreview = {
   title: string;
@@ -52,9 +58,8 @@ export type ArtifactPreview = {
   primaryText: string;
   secondaryLabel?: string;
   secondaryText?: string;
-  visualPath?: string;
+  visualArtifactId?: RunArtifactId;
 };
-export type EmbeddedPreviewState = "idle" | "loading" | "ready" | "error";
 export type ReleaseNotesDigest = {
   latestDate: string | null;
   highlights: string[];
@@ -119,11 +124,6 @@ export const assetDeduplicationOptions: Array<{ value: ScrapeJobConfig["assetDed
   { value: "save-all", label: "Save every file again" }
 ];
 
-export const browserDisplayOptions: Array<{ value: ScrapeJobConfig["browserDisplayMode"]; label: string }> = [
-  { value: "separate-window", label: "Separate Chrome window" },
-  { value: "embedded-preview", label: "Embedded preview" }
-];
-
 export const scrapeModeOptions: Array<{
   value: ScrapeMode;
   label: string;
@@ -154,7 +154,8 @@ export const assetArtifactFilterOptions: Array<{ value: AssetArtifactFilter; lab
   { value: "audio", label: "Audio" },
   { value: "video", label: "Video" },
   { value: "enriched", label: "Extras" },
-  { value: "saved-only", label: "Saved only" }
+  { value: "saved-only", label: "Saved only" },
+  { value: "failed-only", label: "Failed only" }
 ];
 
 export const assetDisplayModeOptions: Array<{ value: AssetDisplayMode; label: string }> = [
@@ -319,16 +320,20 @@ export const defaultConfig: ScrapeJobConfig = {
   respectRobots: true,
   avoidTrackers: true,
   captureScreenshots: true,
-  browserDisplayMode: "separate-window",
   crawlDelayMs: 1500,
   paginationMode: "auto",
   pageRescrapeMode: "skip-known-pages",
   assetDeduplicationMode: "skip-seen-assets",
+  urlRules: { ...DEFAULT_URL_RULE_SETTINGS },
   maxScrollRounds: 6,
   maxLoadMoreClicks: 3,
+  finishTcdbFamily: false,
+  tcdbFamilyHardPageLimit: DEFAULT_TCDB_FAMILY_HARD_PAGE_LIMIT,
+  loadMoreSelector: "",
   waitForSelector: "",
   apiProvider: "openai",
   useLocalFallbacks: true,
+  cloudEnrichment: { ...DEFAULT_CLOUD_ENRICHMENT_SETTINGS },
   enrichment: defaultEnrichment,
   openAiBudget: defaultOpenAiBudget,
   sessionProfileId: ""
@@ -342,6 +347,10 @@ export function normalizeScrapeConfig(config: Partial<ScrapeJobConfig>): ScrapeJ
     ...config,
     scrapeMode,
     allowedDomains: config.allowedDomains ?? defaultConfig.allowedDomains,
+    urlRules: {
+      ...DEFAULT_URL_RULE_SETTINGS,
+      ...(config.urlRules ?? {})
+    },
     contentTypes: {
       ...defaultConfig.contentTypes,
       ...(config.contentTypes ?? {})
@@ -353,6 +362,10 @@ export function normalizeScrapeConfig(config: Partial<ScrapeJobConfig>): ScrapeJ
     openAiBudget: {
       ...defaultConfig.openAiBudget,
       ...(config.openAiBudget ?? {})
+    },
+    cloudEnrichment: {
+      ...defaultConfig.cloudEnrichment,
+      ...(config.cloudEnrichment ?? {})
     },
     sessionProfileId: config.sessionProfileId ?? ""
   };
@@ -381,6 +394,8 @@ export function applyScrapeModeDefaults(mode: ScrapeMode, currentConfig: Partial
     avoidTrackers: true,
     maxScrollRounds: Math.min(current.maxScrollRounds, 4),
     maxLoadMoreClicks: Math.min(current.maxLoadMoreClicks, 1),
+    finishTcdbFamily: false,
+    tcdbFamilyHardPageLimit: Math.max(current.maxPages, current.tcdbFamilyHardPageLimit),
     contentTypes: {
       text: true,
       images: true,
@@ -556,6 +571,8 @@ export function formatRunTrigger(trigger: StoredRun["trigger"]): string {
       return "Scheduled";
     case "schedule-run-now":
       return "Run now";
+    case "retry":
+      return "Targeted retry";
     default:
       return "Manual";
   }
@@ -604,13 +621,6 @@ export function formatRunDuration(run: StoredRun): string {
     return `${minutes}m ${seconds}s`;
   }
   return `${seconds}s`;
-}
-
-export function toFileUrl(targetPath?: string): string | undefined {
-  if (!targetPath) {
-    return undefined;
-  }
-  return encodeURI(`file:///${targetPath.replace(/\\/g, "/")}`);
 }
 
 export function pickAssetVisualPath(asset: ScrapedAssetRecord): string | undefined {
@@ -671,6 +681,8 @@ export function assetMatchesFilter(asset: ScrapedAssetRecord, filter: AssetArtif
       return hasAssetExtras(asset);
     case "saved-only":
       return asset.status === "saved";
+    case "failed-only":
+      return asset.status === "failed";
     default:
       return true;
   }
@@ -688,10 +700,6 @@ export function formatSignedDelta(value: number): string {
     return `${value}`;
   }
   return "0";
-}
-
-export function formatBrowserDisplayMode(mode?: ScrapeJobConfig["browserDisplayMode"]): string {
-  return mode === "embedded-preview" ? "Embedded preview" : "Separate Chrome window";
 }
 
 export function formatScrapeMode(mode?: ScrapeMode): string {
@@ -864,38 +872,73 @@ export function formatUsdRange(range: CostRange | null): string {
 
 export const browserPreviewAPI: ScraperAPI = {
   pickSaveDirectory: async () => null,
-  openPath: async () => false,
   openExternalUrl: async () => false,
   getRunManifest: async () => null,
-  getRunReportBundle: async (rootOutputDir: string) => ({
-    metadataDir: `${rootOutputDir}\\metadata`,
+  getRunReportBundle: async () => ({
     files: [
-      { id: "html", label: "Overview HTML", path: `${rootOutputDir}\\metadata\\run-report.html`, exists: false },
-      { id: "media-html", label: "Media HTML", path: `${rootOutputDir}\\metadata\\run-report-media.html`, exists: false },
-      { id: "markdown", label: "Markdown", path: `${rootOutputDir}\\metadata\\run-report.md`, exists: false },
-      { id: "pages-csv", label: "Pages CSV", path: `${rootOutputDir}\\metadata\\run-pages.csv`, exists: false },
-      { id: "assets-csv", label: "Assets CSV", path: `${rootOutputDir}\\metadata\\run-assets.csv`, exists: false },
-      { id: "cards-csv", label: "Cards CSV", path: `${rootOutputDir}\\metadata\\run-cards.csv`, exists: false },
-      { id: "cards-json", label: "Cards JSON", path: `${rootOutputDir}\\metadata\\run-cards.json`, exists: false }
+      { id: "html", label: "Overview HTML", exists: false },
+      { id: "media-html", label: "Media HTML", exists: false },
+      { id: "markdown", label: "Markdown", exists: false },
+      { id: "pages-csv", label: "Pages CSV", exists: false },
+      { id: "assets-csv", label: "Assets CSV", exists: false },
+      { id: "cards-csv", label: "Cards CSV", exists: false },
+      { id: "cards-json", label: "Cards JSON", exists: false }
     ]
   }),
-  readTextSnippet: async () => null,
+  openReleaseNotes: async () => false,
+  readRunArtifact: async () => null,
+  revealRunArtifact: async () => false,
+  openRunArtifact: async () => false,
   getReleaseNotes: async () => ({
-    path: null,
     content: "Release notes are visible in the desktop app. Open the desktop build to browse the latest progress log."
   }),
   exportRunReport: async () => ({ ok: false, error: "Browser preview only. Open the desktop app to export reports." }),
+  runPreflight: async () => ({
+    checkedAt: new Date().toISOString(),
+    canStart: false,
+    checks: [
+      {
+        id: "desktop-app",
+        label: "Desktop app required",
+        status: "error",
+        summary: "Preflight checks require the desktop app because they inspect your local tools, saved session, and output folder."
+      }
+    ]
+  }),
   startJob: async () => ({ ok: false, error: "Browser preview only. Open the desktop app to run scrapes." }),
+  resumeJob: async () => ({ ok: false, error: "Browser preview only. Open the desktop app to resume scrapes." }),
+  retryFailedRun: async () => ({ ok: false, error: "Browser preview only. Open the desktop app to retry failed targets." }),
   stopActiveJob: async () => false,
+  getRunHistory: async ({ page, pageSize }) => ({ items: [], page, pageSize, total: 0 }),
+  getRunHistoryRetention: async (): Promise<RunHistoryRetentionSettings> => ({ deleteMode: "history-only", vacuumAfterCleanup: false }),
+  saveRunHistoryRetention: async (settings): Promise<RunHistoryRetentionSettings> => settings,
+  applyRunHistoryRetention: async (): Promise<RunHistoryCleanupResult> => ({
+    historyDeleted: 0,
+    outputFoldersDeleted: 0,
+    outputFoldersSkipped: 0,
+    protectedRuns: 0,
+    databaseVacuumed: false
+  }),
+  deleteRunHistory: async (): Promise<RunHistoryCleanupResult> => ({
+    historyDeleted: 0,
+    outputFoldersDeleted: 0,
+    outputFoldersSkipped: 0,
+    protectedRuns: 0,
+    databaseVacuumed: false
+  }),
   getRecentRuns: async () => [],
   listSessions: async () => [],
   openLoginSession: async () => {
     throw new Error("Login sessions are only available in the desktop app.");
   },
+  checkSessionHealth: async () => {
+    throw new Error("Session health checks are only available in the desktop app.");
+  },
   closeLoginSession: async () => false,
   deleteSession: async () => false,
   getSessionWindowState: async () => ({ active: false }),
   listSchedules: async () => [],
+  getScheduleHealth: async () => [],
   saveSchedule: async (schedule) => ({
     id: schedule.id ?? "preview-schedule",
     name: schedule.name,

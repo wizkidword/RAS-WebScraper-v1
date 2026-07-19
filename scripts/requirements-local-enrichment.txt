@@ -1,0 +1,4 @@
+# Local enrichment runtime for RAS WebScraper on Windows.
+# Python 3.9 through 3.12 is supported by these pinned direct dependencies.
+faster-whisper==1.2.1
+rapidocr-onnxruntime==1.4.4

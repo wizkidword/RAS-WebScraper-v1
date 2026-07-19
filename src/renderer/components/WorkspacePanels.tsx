@@ -1,8 +1,13 @@
-import type { Dispatch, SetStateAction } from "react";
-import type { RunManifest, RunReportBundle, ScrapedAssetRecord, ScrapedPageRecord, StoredRun } from "../../shared/types";
+import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import type { RunManifest, RunReportBundle, StoredRun } from "../../shared/types";
+import { failureSummaryForManifest, formatCrawlFailureCategory, getManifestFailures } from "../../shared/crawl-failures";
+import {
+  formatCrawlChangeReason,
+  formatCrawlChangeSummary,
+  type CrawlChangeComparison
+} from "../../shared/change-detection";
 import {
   formatAssetTypeLabel,
-  formatFileSize,
   formatRunDuration,
   formatRunEndedAt,
   formatRunStatus,
@@ -21,14 +26,7 @@ import {
   type TimelineSort
 } from "../app-shell-support";
 
-type CompareSummary = {
-  newPages: ScrapedPageRecord[];
-  missingPages: ScrapedPageRecord[];
-  changedPages: ScrapedPageRecord[];
-  newAssets: ScrapedAssetRecord[];
-  missingAssets: ScrapedAssetRecord[];
-  changedAssets: ScrapedAssetRecord[];
-};
+type CompareSummary = CrawlChangeComparison;
 
 type SiteTimelineSummary = {
   runCount: number;
@@ -65,11 +63,14 @@ interface WorkspacePanelsProps {
   reportExportRunId: string | null;
   openRunOutput: (run: StoredRun) => Promise<void>;
   openRunManifest: (run: StoredRun) => Promise<void>;
+  resumeRun: (run: StoredRun) => Promise<void>;
+  retryFailedRun: (run: StoredRun) => Promise<void>;
+  retryRunId: string | null;
   exportSelectedRunReport: (run: StoredRun) => Promise<void>;
   isRunReportBundleLoading: boolean;
   selectedRunReportBundle: RunReportBundle | null;
   availableReportFiles: RunReportBundle["files"];
-  openArtifactPath: (targetPath: string | undefined, successMessage: string, failureMessage: string) => Promise<void>;
+  openRunArtifact: (run: StoredRun, artifactId: string, successMessage: string, failureMessage: string) => Promise<void>;
   siteTimelineSummary: SiteTimelineSummary | null;
   timelineFilter: TimelineFilter;
   setTimelineFilter: Dispatch<SetStateAction<TimelineFilter>>;
@@ -106,11 +107,14 @@ export function WorkspacePanels({
   reportExportRunId,
   openRunOutput,
   openRunManifest,
+  resumeRun,
+  retryFailedRun,
+  retryRunId,
   exportSelectedRunReport,
   isRunReportBundleLoading,
   selectedRunReportBundle,
   availableReportFiles,
-  openArtifactPath,
+  openRunArtifact,
   siteTimelineSummary,
   timelineFilter,
   setTimelineFilter,
@@ -133,6 +137,15 @@ export function WorkspacePanels({
   compareDeltaCards,
   compareSummary
 }: WorkspacePanelsProps) {
+  const [showFailedOnly, setShowFailedOnly] = useState(false);
+  const runFailures = useMemo(
+    () => selectedRunManifest ? getManifestFailures(selectedRunManifest) : [],
+    [selectedRunManifest]
+  );
+  const failureSummary = useMemo(
+    () => selectedRunManifest ? failureSummaryForManifest(selectedRunManifest) : undefined,
+    [selectedRunManifest]
+  );
   if (!hasSavedRuns) {
     return (
       <section className="section-block workspace-onboarding">
@@ -225,6 +238,88 @@ export function WorkspacePanels({
               <div><span>Video</span><strong>{selectedRun.counts.video}</strong></div>
             </div>
 
+            {failureSummary && failureSummary.total > 0 ? (
+              <section className="failure-summary-panel">
+                <div className="section-heading">
+                  <h3>Failure summary</h3>
+                  <span>{failureSummary.total} recorded</span>
+                </div>
+                <p className="section-note">
+                  {failureSummary.retryable > 0
+                    ? `${failureSummary.retryable} target${failureSummary.retryable === 1 ? " is" : "s are"} safe to retry without rerunning the completed crawl.`
+                    : "These failures are not safe to retry until the underlying policy, size, or storage issue is fixed."}
+                </p>
+                <div className="failure-summary-grid">
+                  {failureSummary.groups.map((group) => (
+                    <div key={group.category} className="failure-summary-card">
+                      <span>{formatCrawlFailureCategory(group.category)}</span>
+                      <strong>{group.count}</strong>
+                      <p>{group.retryableCount ? `${group.retryableCount} retryable` : "Needs configuration or environment attention"}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="run-actions">
+                  <button type="button" className="mini-button" onClick={() => setShowFailedOnly((current) => !current)}>
+                    {showFailedOnly ? "Hide failed targets" : "Show failed only"}
+                  </button>
+                </div>
+                {showFailedOnly ? (
+                  <div className="failure-list">
+                    {runFailures.map((failure) => (
+                      <article key={failure.id} className="failure-list-item">
+                        <div>
+                          <strong>{formatCrawlFailureCategory(failure.category)}</strong>
+                          <p>{failure.targetUrl ?? "Run-wide failure"}</p>
+                        </div>
+                        <div className="feed-meta">
+                          <span>{failure.targetType}</span>
+                          <span>{failure.retryable ? "retryable" : "fix first"}</span>
+                        </div>
+                        <p>{failure.message}</p>
+                      </article>
+                    ))}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {selectedRunManifest?.changeSummary ? (
+              <div className="manifest-grid">
+                <div className="path-block">
+                  <span>Change summary</span>
+                  <strong>{formatCrawlChangeSummary(selectedRunManifest.changeSummary)}</strong>
+                  <p>
+                    Compared with run {selectedRunManifest.changeSummary.baselineRunId}.
+                    {selectedRunManifest.changeSummary.removalsChecked
+                      ? " Removed pages and assets were checked."
+                      : " Removed pages and assets were not claimed because this was a partial or skip-known crawl."}
+                  </p>
+                </div>
+                {selectedRunManifest.changeSummary.highlights.length > 0 ? (
+                  <div className="path-block">
+                    <span>Examples</span>
+                    <strong>{selectedRunManifest.changeSummary.highlights[0]?.label}</strong>
+                    <p>
+                      {selectedRunManifest.changeSummary.highlights
+                        .slice(0, 3)
+                        .map((highlight) => [highlight.kind, highlight.reasons?.map(formatCrawlChangeReason).join(", ")].filter(Boolean).join(": "))
+                        .join(" • ")}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {selectedRunManifest?.urlRuleSummary?.skipped.length ? (
+              <div className="manifest-grid">
+                <div className="path-block manifest-wide-card">
+                  <span>URLs skipped by rule</span>
+                  <strong>{selectedRunManifest.urlRuleSummary.skipped.reduce((total, entry) => total + entry.count, 0)} discovered URLs</strong>
+                  <p>{selectedRunManifest.urlRuleSummary.skipped.map((entry) => `${entry.rule}: ${entry.count}`).join(" • ")}</p>
+                </div>
+              </div>
+            ) : null}
+
             {selectedRunManifest?.tcdbSummary ? (
               <div className="manifest-grid">
                 <div className="path-block">
@@ -297,6 +392,22 @@ export function WorkspacePanels({
             </div>
 
             <div className="run-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={selectedRun.status === "completed" || progressRunId === selectedRun.id}
+                onClick={() => void resumeRun(selectedRun)}
+              >
+                Resume from checkpoint
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={!failureSummary?.retryable || progressRunId === selectedRun.id || retryRunId === selectedRun.id}
+                onClick={() => void retryFailedRun(selectedRun)}
+              >
+                {retryRunId === selectedRun.id ? "Starting retry..." : "Retry failed targets"}
+              </button>
               <button type="button" className="secondary-button" onClick={() => void openRunOutput(selectedRun)}>Open output folder</button>
               <button type="button" className="secondary-button" onClick={() => void openRunManifest(selectedRun)}>Open run manifest</button>
               <button
@@ -383,15 +494,16 @@ export function WorkspacePanels({
                 <div key={file.id} className={file.exists ? "path-block report-file-card report-file-card-ready" : "path-block report-file-card"}>
                   <span>{file.label}</span>
                   <strong>{file.exists ? "Ready" : "Not exported yet"}</strong>
-                  <p>{file.exists ? `${file.path}\nUpdated ${formatTimestamp(file.updatedAt)}` : file.path}</p>
+                  <p>{file.exists ? `Updated ${formatTimestamp(file.updatedAt)}` : "Create this report bundle to make the file available."}</p>
                   <div className="artifact-actions">
                     <button
                       type="button"
                       className="mini-button"
                       disabled={!file.exists}
                       onClick={() =>
-                        void openArtifactPath(
-                          file.path,
+                        void openRunArtifact(
+                          selectedRun,
+                          `report:${file.id}`,
                           `Opened ${file.label.toLowerCase()} for ${selectedRun.siteLabel}.`,
                           `Unable to open ${file.label.toLowerCase()} for ${selectedRun.siteLabel}.`
                         )
@@ -409,8 +521,9 @@ export function WorkspacePanels({
                 type="button"
                 className="secondary-button"
                 onClick={() =>
-                  void openArtifactPath(
-                    selectedRunReportBundle.metadataDir,
+                  void openRunArtifact(
+                    selectedRun,
+                    "metadata-root",
                     `Opened the metadata folder for ${selectedRun.siteLabel}.`,
                     `Unable to open the metadata folder for ${selectedRun.siteLabel}.`
                   )
@@ -658,10 +771,10 @@ export function WorkspacePanels({
                 <div className="compare-list-grid">
                   <div className="snippet-block">
                     <span>New pages</span>
-                    <strong>{compareSummary?.newPages.length ?? 0}</strong>
-                    {compareSummary?.newPages.length ? (
+                    <strong>{compareSummary?.pages.added.length ?? 0}</strong>
+                    {compareSummary?.pages.added.length ? (
                       <ul className="compare-list">
-                        {compareSummary.newPages.map((page) => (
+                        {compareSummary.pages.added.slice(0, 6).map((page) => (
                           <li key={page.id}><strong>{page.title}</strong><span>{page.url}</span></li>
                         ))}
                       </ul>
@@ -671,26 +784,28 @@ export function WorkspacePanels({
                   </div>
 
                   <div className="snippet-block">
-                    <span>Missing pages</span>
-                    <strong>{compareSummary?.missingPages.length ?? 0}</strong>
-                    {compareSummary?.missingPages.length ? (
+                    <span>Removed pages</span>
+                    <strong>{compareSummary?.removalsChecked ? compareSummary.pages.removed.length : "—"}</strong>
+                    {!compareSummary?.removalsChecked ? (
+                      <p className="empty-copy">Not claimed because this crawl did not revisit every known page.</p>
+                    ) : compareSummary.pages.removed.length ? (
                       <ul className="compare-list">
-                        {compareSummary.missingPages.map((page) => (
+                        {compareSummary.pages.removed.slice(0, 6).map((page) => (
                           <li key={page.id}><strong>{page.title}</strong><span>{page.url}</span></li>
                         ))}
                       </ul>
                     ) : (
-                      <p className="empty-copy">No missing page URLs in this sample.</p>
+                      <p className="empty-copy">No removed page URLs were detected.</p>
                     )}
                   </div>
 
                   <div className="snippet-block">
                     <span>Changed pages</span>
-                    <strong>{compareSummary?.changedPages.length ?? 0}</strong>
-                    {compareSummary?.changedPages.length ? (
+                    <strong>{compareSummary?.pages.changed.length ?? 0}</strong>
+                    {compareSummary?.pages.changed.length ? (
                       <ul className="compare-list">
-                        {compareSummary.changedPages.map((page) => (
-                          <li key={page.id}><strong>{page.title}</strong><span>{page.textLength.toLocaleString()} chars now</span></li>
+                        {compareSummary.pages.changed.slice(0, 6).map((change) => (
+                          <li key={change.page.id}><strong>{change.page.title}</strong><span>{change.reasons.map(formatCrawlChangeReason).join(", ")}</span></li>
                         ))}
                       </ul>
                     ) : (
@@ -700,10 +815,10 @@ export function WorkspacePanels({
 
                   <div className="snippet-block">
                     <span>New assets</span>
-                    <strong>{compareSummary?.newAssets.length ?? 0}</strong>
-                    {compareSummary?.newAssets.length ? (
+                    <strong>{compareSummary?.assets.added.length ?? 0}</strong>
+                    {compareSummary?.assets.added.length ? (
                       <ul className="compare-list">
-                        {compareSummary.newAssets.map((asset) => (
+                        {compareSummary.assets.added.slice(0, 6).map((asset) => (
                           <li key={asset.id}><strong>{formatAssetTypeLabel(asset.type)}</strong><span>{asset.url}</span></li>
                         ))}
                       </ul>
@@ -713,26 +828,28 @@ export function WorkspacePanels({
                   </div>
 
                   <div className="snippet-block">
-                    <span>Missing assets</span>
-                    <strong>{compareSummary?.missingAssets.length ?? 0}</strong>
-                    {compareSummary?.missingAssets.length ? (
+                    <span>Removed assets</span>
+                    <strong>{compareSummary?.removalsChecked ? compareSummary.assets.removed.length : "—"}</strong>
+                    {!compareSummary?.removalsChecked ? (
+                      <p className="empty-copy">Not claimed because this crawl did not revisit every known page.</p>
+                    ) : compareSummary.assets.removed.length ? (
                       <ul className="compare-list">
-                        {compareSummary.missingAssets.map((asset) => (
+                        {compareSummary.assets.removed.slice(0, 6).map((asset) => (
                           <li key={asset.id}><strong>{formatAssetTypeLabel(asset.type)}</strong><span>{asset.url}</span></li>
                         ))}
                       </ul>
                     ) : (
-                      <p className="empty-copy">No missing asset URLs in this sample.</p>
+                      <p className="empty-copy">No removed asset URLs were detected.</p>
                     )}
                   </div>
 
                   <div className="snippet-block">
                     <span>Changed assets</span>
-                    <strong>{compareSummary?.changedAssets.length ?? 0}</strong>
-                    {compareSummary?.changedAssets.length ? (
+                    <strong>{compareSummary?.assets.changed.length ?? 0}</strong>
+                    {compareSummary?.assets.changed.length ? (
                       <ul className="compare-list">
-                        {compareSummary.changedAssets.map((asset) => (
-                          <li key={asset.id}><strong>{formatAssetTypeLabel(asset.type)}</strong><span>{formatFileSize(asset.sizeBytes)} now</span></li>
+                        {compareSummary.assets.changed.slice(0, 6).map((change) => (
+                          <li key={change.asset.id}><strong>{formatAssetTypeLabel(change.asset.type)}</strong><span>{change.reasons.map(formatCrawlChangeReason).join(", ")}</span></li>
                         ))}
                       </ul>
                     ) : (

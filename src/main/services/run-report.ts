@@ -2,14 +2,19 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { neutralizeSpreadsheetFormula } from "../../shared/csv-safety";
 import type {
   RunManifest,
   RunReportBundle,
-  RunReportExportResult,
   ScrapedAssetRecord,
   ScrapedPageRecord,
   StructuredFieldValue
 } from "../../shared/types";
+
+interface InternalRunReportExportResult {
+  ok: boolean;
+  error?: string;
+}
 
 interface CardExportRecord {
   run_id: string;
@@ -83,8 +88,18 @@ function formatSize(sizeBytes?: number): string {
   return sizeBytes ? `${Math.max(1, Math.round(sizeBytes / 1024))} KB` : "--";
 }
 
+const OVERVIEW_REPORT_CSP =
+  "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; img-src 'none'; media-src 'none'; object-src 'none'; script-src 'none'; style-src 'unsafe-inline'";
+
+const MEDIA_REPORT_CSP =
+  "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; img-src file:; media-src 'none'; object-src 'none'; script-src 'none'; style-src 'unsafe-inline'";
+
+function contentSecurityPolicyMeta(policy: string): string {
+  return `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
+}
+
 function csvEscape(value: string | number | boolean | undefined): string {
-  const text = String(value ?? "");
+  const text = neutralizeSpreadsheetFormula(value);
   if (text.includes(",") || text.includes("\"") || text.includes("\n")) {
     return `"${text.replace(/"/g, "\"\"")}"`;
   }
@@ -276,7 +291,7 @@ function buildMarkdownReport(manifest: RunManifest): string {
     `- Enrichment: ${enabledEnrichment}`,
     `- Provider: ${config.apiProvider}`,
     `- Local fallback: ${config.useLocalFallbacks ? "on" : "off"}`,
-    `- Browser display: ${config.browserDisplayMode}`,
+    "- Browser display: Separate Selenium Chrome window",
     `- Crawl delay: ${config.crawlDelayMs} ms`,
     `- Pagination mode: ${config.paginationMode}`,
     `- Revisit rule: ${config.pageRescrapeMode}`,
@@ -316,7 +331,7 @@ function buildMarkdownReport(manifest: RunManifest): string {
   ].join("\n");
 }
 
-function buildHtmlReport(manifest: RunManifest): string {
+export function buildHtmlReport(manifest: RunManifest): string {
   const { run, config, pages, assets } = manifest;
   const enabledContent = Object.entries(config.contentTypes)
     .filter(([, enabled]) => enabled)
@@ -345,7 +360,7 @@ function buildHtmlReport(manifest: RunManifest): string {
     ["Enrichment", enabledEnrichment],
     ["Provider", config.apiProvider],
     ["Local fallback", config.useLocalFallbacks ? "on" : "off"],
-    ["Browser display", config.browserDisplayMode],
+    ["Browser display", "Separate Selenium Chrome window"],
     ["Crawl delay", `${config.crawlDelayMs} ms`],
     ["Pagination mode", config.paginationMode],
     ["Revisit rule", config.pageRescrapeMode],
@@ -395,6 +410,7 @@ function buildHtmlReport(manifest: RunManifest): string {
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    ${contentSecurityPolicyMeta(OVERVIEW_REPORT_CSP)}
     <title>Run Report - ${escapeHtml(run.siteLabel)}</title>
     <style>
       :root { color-scheme: dark; font-family: Inter, Segoe UI, sans-serif; }
@@ -459,7 +475,7 @@ function buildHtmlReport(manifest: RunManifest): string {
 </html>`;
 }
 
-function buildMediaHtmlReport(manifest: RunManifest): string {
+export function buildMediaHtmlReport(manifest: RunManifest): string {
   const { run, assets } = manifest;
   const featuredAssets = assets.filter((asset) => Boolean(pickAssetVisualPath(asset))).slice(0, 24);
   const mediaCards = featuredAssets
@@ -487,6 +503,7 @@ function buildMediaHtmlReport(manifest: RunManifest): string {
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    ${contentSecurityPolicyMeta(MEDIA_REPORT_CSP)}
     <title>Media Report - ${escapeHtml(run.siteLabel)}</title>
     <style>
       :root { color-scheme: dark; font-family: Inter, Segoe UI, sans-serif; }
@@ -535,12 +552,26 @@ function buildPagesCsv(manifest: RunManifest): string {
       page.id,
       page.title,
       page.url,
+      page.identity?.requestedUrl ?? page.url,
+      page.identity?.redirectChain.join(" -> ") ?? page.url,
+      page.identity?.finalUrl ?? page.url,
+      page.identity?.declaredCanonicalUrl ?? "",
+      page.identity?.normalizedUrlKey ?? "",
+      page.identity?.retrievedAt ?? page.extractedAt,
+      page.identity?.navigationStatus ?? "",
+      page.identity?.httpStatus ?? "",
+      page.identity?.redirectCount ?? "",
+      page.identity?.contentSha256 ?? "",
+      page.identity?.normalizedTextSha256 ?? "",
+      page.identity?.robotsDecision ?? "",
+      page.identity?.sessionProfileId ?? "",
       page.textLength,
       page.counts.images,
       page.counts.documents,
       page.counts.audio,
       page.counts.video,
       page.summaryFilePath ?? "",
+      JSON.stringify(page.enrichmentProvenance ?? []),
       page.screenshotPath ?? "",
       page.textFilePath,
       page.metadataFilePath,
@@ -578,12 +609,26 @@ function buildPagesCsv(manifest: RunManifest): string {
       "id",
       "title",
       "url",
+      "requested_url",
+      "redirect_chain",
+      "final_url",
+      "declared_canonical_url",
+      "normalized_url_key",
+      "retrieved_at",
+      "navigation_status",
+      "http_status",
+      "redirect_count",
+      "content_sha256",
+      "normalized_text_sha256",
+      "robots_decision",
+      "session_profile_id",
       "text_length",
       "images_found",
       "documents_found",
       "audio_found",
       "video_found",
       "summary_file",
+      "enrichment_provenance",
       "screenshot_file",
       "text_file",
       "metadata_file",
@@ -632,6 +677,7 @@ function buildAssetsCsv(manifest: RunManifest): string {
       asset.enrichment?.ocrPath ?? "",
       asset.enrichment?.tagsPath ?? "",
       asset.enrichment?.thumbnailPaths?.join(" | ") ?? "",
+      JSON.stringify(asset.enrichment?.provenance ?? []),
       asset.discoveredAt
     ]
       .map(csvEscape)
@@ -653,13 +699,14 @@ function buildAssetsCsv(manifest: RunManifest): string {
       "ocr_path",
       "tags_path",
       "thumbnail_paths",
+      "enrichment_provenance",
       "discovered_at"
     ].join(","),
     ...rows
   ].join("\n");
 }
 
-export async function exportRunReport(rootOutputDir: string): Promise<RunReportExportResult> {
+export async function exportRunReport(rootOutputDir: string): Promise<InternalRunReportExportResult> {
   try {
     const metadataDir = join(rootOutputDir, "metadata");
     const manifestPath = join(metadataDir, "run-manifest.json");
@@ -685,14 +732,7 @@ export async function exportRunReport(rootOutputDir: string): Promise<RunReportE
     await writeFile(cardsJsonPath, JSON.stringify(buildCardsExport(manifest), null, 2), "utf8");
 
     return {
-      ok: true,
-      markdownPath,
-      htmlPath,
-      mediaHtmlPath,
-      pagesCsvPath,
-      assetsCsvPath,
-      cardsCsvPath,
-      cardsJsonPath
+      ok: true
     };
   } catch (error) {
     return {
@@ -719,21 +759,20 @@ export async function getRunReportBundle(rootOutputDir: string): Promise<RunRepo
       try {
         const details = await stat(file.path);
         return {
-          ...file,
+          id: file.id,
+          label: file.label,
           exists: true,
           updatedAt: details.mtime.toISOString()
         };
       } catch {
         return {
-          ...file,
+          id: file.id,
+          label: file.label,
           exists: false
         };
       }
     })
   );
 
-  return {
-    metadataDir,
-    files
-  };
+  return { files };
 }

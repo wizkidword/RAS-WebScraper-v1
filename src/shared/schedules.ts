@@ -1,9 +1,15 @@
 import type { ScheduleExecutionMode, ScheduledJob } from "./types";
 
 export const DEFAULT_SCHEDULE_EXECUTION_MODE: ScheduleExecutionMode = "app-open";
+export const SCHEDULE_TIMEZONE_POLICY = "system-local" as const;
+export const SCHEDULE_MISSED_RUN_POLICY = "skip-and-schedule-next" as const;
 
 function parseTimeSegment(value: string | undefined, fallback: number, upperBound: number): number {
-  return Math.max(0, Math.min(upperBound, Number(value) || fallback));
+  if (!value || !/^\d{1,2}$/.test(value)) {
+    return fallback;
+  }
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 && parsed <= upperBound ? parsed : fallback;
 }
 
 export function parseTimeOfDay(value?: string): { hour: number; minute: number } {

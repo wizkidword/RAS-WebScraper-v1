@@ -1,5 +1,5 @@
-import type { Dispatch, RefObject, SetStateAction } from "react";
-import type { ScheduledJob, StoredRun } from "../../shared/types";
+import type { Dispatch, SetStateAction } from "react";
+import type { ScheduleHealthReport, ScheduledJob, StoredRun } from "../../shared/types";
 import {
   formatLogLevel,
   formatRunStatus,
@@ -10,7 +10,6 @@ import {
   scheduleExecutionOptions,
   summarizeRunOutcome,
   weekdayOptions,
-  type EmbeddedPreviewState,
   type SaveSchedulePayload
 } from "../app-shell-support";
 
@@ -29,25 +28,22 @@ interface AppSidebarProps {
   saveSchedule: () => Promise<void>;
   resetScheduleEditor: () => void;
   scheduleRunLookup: Map<string, StoredRun[]>;
+  scheduleHealthLookup: Map<string, ScheduleHealthReport>;
+  refreshScheduleHealth: () => Promise<void>;
+  isScheduleHealthLoading: boolean;
   editSchedule: (schedule: ScheduledJob) => void;
   runScheduleNow: (schedule: ScheduledJob) => Promise<void>;
   toggleScheduleEnabled: (schedule: ScheduledJob) => Promise<void>;
   deleteSchedule: (schedule: ScheduledJob) => Promise<void>;
-  embeddedPreviewStatusLabel: string;
-  embeddedPreviewState: EmbeddedPreviewState;
-  embeddedPreviewError: string | null;
-  embeddedPreviewTarget: string | null;
+  latestCaptureStatusLabel: string;
+  currentPageTarget: string | null;
   hasDesktopAPI: boolean;
-  reloadEmbeddedPreview: () => void;
-  openEmbeddedPreviewExternally: () => Promise<void>;
-  latestScreenshot: string | undefined;
-  embeddedPreviewRef: RefObject<HTMLElement | null>;
-  browserDisplayMode: "embedded-preview" | "separate-window";
+  openCurrentPageExternally: () => Promise<void>;
+  latestScreenshotUrl: string | undefined;
   logs: LogEntry[];
   releaseNotesContent: string | null;
   releaseNotesPreview: string | null;
-  releaseNotesPath: string | null;
-  openArtifactPath: (targetPath: string | undefined, successMessage: string, failureMessage: string) => Promise<void>;
+  openReleaseNotes: () => Promise<void>;
 }
 
 export function AppSidebar({
@@ -58,25 +54,22 @@ export function AppSidebar({
   saveSchedule,
   resetScheduleEditor,
   scheduleRunLookup,
+  scheduleHealthLookup,
+  refreshScheduleHealth,
+  isScheduleHealthLoading,
   editSchedule,
   runScheduleNow,
   toggleScheduleEnabled,
   deleteSchedule,
-  embeddedPreviewStatusLabel,
-  embeddedPreviewState,
-  embeddedPreviewError,
-  embeddedPreviewTarget,
+  latestCaptureStatusLabel,
+  currentPageTarget,
   hasDesktopAPI,
-  reloadEmbeddedPreview,
-  openEmbeddedPreviewExternally,
-  latestScreenshot,
-  embeddedPreviewRef,
-  browserDisplayMode,
+  openCurrentPageExternally,
+  latestScreenshotUrl,
   logs,
   releaseNotesContent,
   releaseNotesPreview,
-  releaseNotesPath,
-  openArtifactPath
+  openReleaseNotes
 }: AppSidebarProps) {
   return (
     <aside className="right-pane">
@@ -217,7 +210,12 @@ export function AppSidebar({
         <div className="form-cluster">
           <div className="subsection-heading">
             <strong>Saved jobs</strong>
-            <span>{schedules.length === 0 ? "none yet" : `${schedules.length} saved`}</span>
+            <div className="subsection-actions">
+              <span>{schedules.length === 0 ? "none yet" : `${schedules.length} saved`}</span>
+              <button type="button" className="mini-button" onClick={() => void refreshScheduleHealth()} disabled={isScheduleHealthLoading}>
+                {isScheduleHealthLoading ? "Checking…" : "Refresh health"}
+              </button>
+            </div>
           </div>
 
           <div className="run-list">
@@ -229,6 +227,7 @@ export function AppSidebar({
               schedules.map((schedule) => {
                 const scheduleRuns = scheduleRunLookup.get(schedule.id) ?? [];
                 const lastRun = scheduleRuns[0];
+                const health = scheduleHealthLookup.get(schedule.id);
 
                 return (
                   <article key={schedule.id} className="run-item schedule-item">
@@ -246,10 +245,45 @@ export function AppSidebar({
                     <div className="schedule-card-copy">
                       <p>{summarizeRunOutcome(lastRun)}</p>
                       <div className="run-summary-strip">
-                        <span>{schedule.lastRunAt ? `Last ${formatTimestamp(schedule.lastRunAt)}` : "Last --"}</span>
+                        <span>{schedule.lastRunAt ? `Started ${formatTimestamp(schedule.lastRunAt)}` : "Started --"}</span>
+                        <span>{schedule.lastSuccessfulRunAt ? `Success ${formatTimestamp(schedule.lastSuccessfulRunAt)}` : "Success --"}</span>
                         <span>{schedule.nextRunAt ? `Next ${formatTimestamp(schedule.nextRunAt)}` : "Paused"}</span>
+                        <span>
+                          {schedule.lastAttempt
+                            ? `Attempt ${schedule.lastAttempt.status} (${schedule.lastAttempt.source === "windows-task" ? "Windows Task" : "UI"})`
+                            : "Attempt --"}
+                        </span>
                       </div>
                     </div>
+                    <div className="schedule-health-grid">
+                      <div className="schedule-health-card">
+                        <span>Last attempt</span>
+                        <strong>{schedule.lastAttempt ? `${schedule.lastAttempt.status} · ${formatTimestamp(schedule.lastAttempt.startedAt)}` : "No attempt yet"}</strong>
+                      </div>
+                      <div className="schedule-health-card">
+                        <span>Last success</span>
+                        <strong>{schedule.lastSuccessfulRunAt ? formatTimestamp(schedule.lastSuccessfulRunAt) : "No success yet"}</strong>
+                      </div>
+                      <div className={schedule.lastFailureAt ? "schedule-health-card schedule-health-card-problem" : "schedule-health-card"}>
+                        <span>Last failure</span>
+                        <strong>{schedule.lastFailureAt ? formatTimestamp(schedule.lastFailureAt) : "None recorded"}</strong>
+                      </div>
+                      <div className="schedule-health-card">
+                        <span>Active run</span>
+                        <strong>{health?.activeRunId ?? "None"}</strong>
+                      </div>
+                      <div className={`schedule-health-card schedule-health-card-${health?.windowsTask.status ?? "unknown"}`}>
+                        <span>Windows task</span>
+                        <strong>{health ? health.windowsTask.status.replace(/-/g, " ") : "Checking"}</strong>
+                        <p>{health?.windowsTask.summary ?? "Reading task registration health."}{health?.windowsTask.taskState ? ` State: ${health.windowsTask.taskState}.` : ""}</p>
+                      </div>
+                      <div className={`schedule-health-card schedule-health-card-${health?.session.status ?? "unknown"}`}>
+                        <span>Saved session</span>
+                        <strong>{health ? health.session.status.replace(/-/g, " ") : "Checking"}</strong>
+                        <p>{health?.session.summary ?? "Reading saved-session health."}</p>
+                      </div>
+                    </div>
+                    {schedule.lastFailureReason ? <p className="schedule-failure-reason">Last failure: {schedule.lastFailureReason}</p> : null}
                     <div className="schedule-actions">
                       <button type="button" className="mini-button" onClick={() => editSchedule(schedule)}>
                         Edit
@@ -286,71 +320,25 @@ export function AppSidebar({
       <section className="section-block preview-block">
         <div className="section-heading">
           <h2>Latest capture</h2>
-          <span>{embeddedPreviewStatusLabel}</span>
+          <span>{latestCaptureStatusLabel}</span>
         </div>
-        <p className="section-note">
-          {browserDisplayMode === "embedded-preview"
-            ? embeddedPreviewState === "error"
-              ? embeddedPreviewError ?? "The embedded preview had trouble loading, so this panel can fall back to saved screenshots."
-              : "The in-app view follows the current page while Chrome does the scraping."
-            : "Chrome stays in front while this panel keeps the latest saved screenshot."}
-        </p>
+        <p className="section-note">Chrome remains the active scraper browser. This panel shows the latest saved screenshot instead of rendering untrusted sites in-app.</p>
 
-        {browserDisplayMode === "embedded-preview" ? (
-          <div className="preview-toolbar">
-            <div className="feed-meta">
-              <span>{embeddedPreviewTarget ? "Preview target ready" : "No preview URL yet"}</span>
-              <span>
-                {embeddedPreviewState === "ready"
-                  ? "Webview connected"
-                  : embeddedPreviewState === "loading"
-                    ? "Connecting"
-                    : embeddedPreviewState === "error"
-                      ? "Using fallback when available"
-                      : "Waiting"}
-              </span>
-            </div>
-            <div className="run-actions">
-              <button type="button" className="mini-button" onClick={reloadEmbeddedPreview} disabled={!hasDesktopAPI || !embeddedPreviewTarget}>
-                Refresh preview
-              </button>
-              <button type="button" className="mini-button" onClick={() => void openEmbeddedPreviewExternally()} disabled={!embeddedPreviewTarget}>
-                Open page
-              </button>
-            </div>
+        <div className="preview-toolbar">
+          <div className="feed-meta">
+            <span>{currentPageTarget ? "Current page ready" : "No valid page URL yet"}</span>
           </div>
-        ) : null}
+          <div className="run-actions">
+            <button type="button" className="mini-button" onClick={() => void openCurrentPageExternally()} disabled={!hasDesktopAPI || !currentPageTarget}>
+              Open page
+            </button>
+          </div>
+        </div>
 
-        {hasDesktopAPI && browserDisplayMode === "embedded-preview" && embeddedPreviewTarget && embeddedPreviewState !== "error" ? (
-          <div className="embedded-preview-shell">
-            <div className="embedded-preview-note">
-              <span>Previewing</span>
-              <strong>{embeddedPreviewTarget}</strong>
-              <p>
-                {embeddedPreviewState === "ready"
-                  ? "The in-app view is following the current page while Selenium Chrome remains the active scraper browser."
-                  : "The preview is catching up to the current page. If a site blocks embedding, use Open page or the saved screenshot fallback."}
-              </p>
-            </div>
-            <webview ref={embeddedPreviewRef} className="preview-webview" src={embeddedPreviewTarget} />
-          </div>
-        ) : latestScreenshot ? (
-          <div className="embedded-fallback-shell">
-            {browserDisplayMode === "embedded-preview" ? (
-              <div className="embedded-preview-note">
-                <span>Screenshot fallback</span>
-                <strong>{embeddedPreviewTarget ?? "Waiting for a previewable page"}</strong>
-                <p>{embeddedPreviewError ?? "A saved screenshot is shown here until the embedded preview is ready again."}</p>
-              </div>
-            ) : null}
-            <img className="preview-image" src={`file://${latestScreenshot}`} alt="Latest page screenshot" />
-          </div>
+        {latestScreenshotUrl ? (
+          <img className="preview-image" src={latestScreenshotUrl} alt="Latest saved page screenshot" />
         ) : (
-          <div className="preview-placeholder">
-            {browserDisplayMode === "embedded-preview"
-              ? embeddedPreviewError ?? "Open the desktop app to use the embedded preview. Until then, saved screenshots appear here."
-              : "The separate Chrome window is the live browser. Saved screenshots appear here."}
-          </div>
+          <div className="preview-placeholder">The separate Chrome window is the live browser. Saved screenshots appear here after capture.</div>
         )}
       </section>
 
@@ -392,8 +380,8 @@ export function AppSidebar({
           <button
             type="button"
             className="secondary-button"
-            disabled={!releaseNotesPath}
-            onClick={() => void openArtifactPath(releaseNotesPath ?? "", "Opened release notes.", "Unable to open release notes.")}
+            disabled={!releaseNotesContent}
+            onClick={() => void openReleaseNotes()}
           >
             Open file
           </button>

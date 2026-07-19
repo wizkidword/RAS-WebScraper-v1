@@ -1,31 +1,33 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ContentSelection,
+  CloudEnrichmentSettings,
+  CloudRedactionPattern,
   EnrichmentSelection,
   OpenAIBudgetSettings,
-  RunManifest,
-  RunReportBundle,
-  ScheduledJob,
+  RunHistoryDeleteMode,
+  ScrapePreflightReport,
   ScrapeEvent,
   ScrapeJobConfig,
   ScrapeProgress,
   ScrapedAssetRecord,
   ScrapedPageRecord,
-  SessionProfile,
-  SessionWindowState,
   StoredRun
 } from "../shared/types";
-import { withScheduleDefaults } from "../shared/schedules";
+import { DEFAULT_URL_RULE_SETTINGS, validateUrlRuleSettings } from "../shared/url-rules";
+import { resolveTcdbFamilyExpansion } from "../shared/tcdb-family-policy";
+import { CLOUD_REDACTION_PATTERN_OPTIONS, normalizeCloudEnrichmentOrigin } from "../shared/cloud-enrichment-privacy";
+import { createRunArtifactUrl, pageArtifactId, RUN_ARTIFACT_IDS } from "../shared/run-artifacts";
 import {
   OPENAI_COST_ASSUMPTIONS,
   OPENAI_IMAGE_MODEL,
   OPENAI_OCR_MAX_OUTPUT_TOKENS,
   OPENAI_PRICING,
-  OPENAI_PRICING_VERIFIED_ON,
   OPENAI_SUMMARY_MAX_OUTPUT_TOKENS,
   OPENAI_TAG_MAX_OUTPUT_TOKENS,
   OPENAI_TEXT_MODEL,
-  OPENAI_TRANSCRIBE_MODEL
+  OPENAI_TRANSCRIBE_MODEL,
+  getOpenAiPricingStatus
 } from "../shared/openai-costs";
 import { AppSidebar } from "./components/AppSidebar";
 import { ArtifactBrowser } from "./components/ArtifactBrowser";
@@ -33,67 +35,44 @@ import { WorkspacePanels } from "./components/WorkspacePanels";
 import {
   AppErrorBoundary,
   assetDeduplicationOptions,
-  assetComparisonKey,
-  assetMatchesFilter,
-  assetMatchesQuery,
-  browserDisplayOptions,
   browserPreviewAPI,
   contentOptions,
-  createDefaultScheduleDraft,
-  createTimelineSiteKey,
   defaultConfig,
   defaultCounts,
   enrichmentOptions,
-  formatAllowedDomains,
-  formatApiProvider,
-  formatBrowserDisplayMode,
-  formatScrapeMode,
   formatRunDuration,
-  formatEnabledItems,
   formatRunStatus,
   formatRunTrigger,
-  formatScheduleExecutionMode,
   formatTimestamp,
   formatUsdRange,
-  hasAssetExtras,
-  loadTimelinePresets,
   looksLikePlaceholderUrl,
-  manifestPathForRun,
   multiplyCostRange,
   normalizeScrapeConfig,
   normalizePreviewableUrl,
   openAiBudgetPresets,
-  pageMatchesFilter,
-  pageMatchesQuery,
   paginationOptions,
   pageRescrapeOptions,
-  pickAssetVisualPath,
-  persistTimelinePresets,
   providerOptions,
   applyScrapeModeDefaults,
   scrapeModeOptions,
-  sortRunsByStartedAt,
   starterPresets,
   sumCostRanges,
-  toScheduleSavePayload,
   tokensToUsd,
-  type ArtifactPreview,
-  type ArtifactSelection,
-  type AssetArtifactFilter,
-  type AssetDisplayMode,
-  type CompareDeltaItem,
   type CostRange,
-  type EmbeddedPreviewState,
-  type ManifestInspectorMode,
-  type PageArtifactFilter,
-  type SaveSchedulePayload,
   type StarterPreset,
-  type TimelineEntry,
-  type TimelineFilter,
-  type TimelinePreset,
-  type TimelineSort,
-  upsertRecentRun
 } from "./app-shell-support";
+import { useSessionScheduleState } from "./hooks/use-session-schedule-state";
+import { useRunHistoryState } from "./hooks/use-run-history-state";
+import { useArtifactBrowserState } from "./hooks/use-artifact-browser-state";
+import { useRunTimelineState } from "./hooks/use-run-timeline-state";
+import { useSelectedRunDetailsState } from "./hooks/use-selected-run-details-state";
+
+function parseRuleLines(value: string): string[] {
+  return value
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
 
 function AppShell() {
   const hasDesktopAPI = typeof window !== "undefined" && typeof window.scraperAPI !== "undefined";
@@ -102,70 +81,152 @@ function AppShell() {
   const [statusMessage, setStatusMessage] = useState(
     hasDesktopAPI ? "Ready. Set a start URL and save folder." : "Browser preview mode. Open the desktop app for live scraping."
   );
+  const [preflightReport, setPreflightReport] = useState<ScrapePreflightReport | null>(null);
+  const [isPreflightRunning, setIsPreflightRunning] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [logs, setLogs] = useState<Array<{ id: string; level: string; message: string; timestamp: string }>>([]);
   const [pages, setPages] = useState<ScrapedPageRecord[]>([]);
   const [assets, setAssets] = useState<ScrapedAssetRecord[]>([]);
   const [progress, setProgress] = useState<ScrapeProgress | null>(null);
-  const [recentRuns, setRecentRuns] = useState<StoredRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [selectedRunManifest, setSelectedRunManifest] = useState<RunManifest | null>(null);
-  const [isRunManifestLoading, setIsRunManifestLoading] = useState(false);
-  const [selectedRunReportBundle, setSelectedRunReportBundle] = useState<RunReportBundle | null>(null);
-  const [isRunReportBundleLoading, setIsRunReportBundleLoading] = useState(false);
-  const [compareRunId, setCompareRunId] = useState("");
-  const [compareRunManifest, setCompareRunManifest] = useState<RunManifest | null>(null);
-  const [isCompareRunManifestLoading, setIsCompareRunManifestLoading] = useState(false);
-  const [timelineFilter, setTimelineFilter] = useState<TimelineFilter>("all");
-  const [timelineSort, setTimelineSort] = useState<TimelineSort>("newest");
-  const [timelinePresetName, setTimelinePresetName] = useState("");
-  const [timelinePresets, setTimelinePresets] = useState<TimelinePreset[]>([]);
-  const [activeTimelinePresetId, setActiveTimelinePresetId] = useState<string | null>(null);
-  const [manifestInspectorMode, setManifestInspectorMode] = useState<ManifestInspectorMode>("config");
-  const [reportExportRunId, setReportExportRunId] = useState<string | null>(null);
-  const [selectedArtifact, setSelectedArtifact] = useState<ArtifactSelection>(null);
-  const [artifactQuery, setArtifactQuery] = useState("");
-  const [pageArtifactFilter, setPageArtifactFilter] = useState<PageArtifactFilter>("all");
-  const [assetArtifactFilter, setAssetArtifactFilter] = useState<AssetArtifactFilter>("all");
-  const [assetDisplayMode, setAssetDisplayMode] = useState<AssetDisplayMode>("list");
-  const [artifactPreview, setArtifactPreview] = useState<ArtifactPreview | null>(null);
-  const [isArtifactPreviewLoading, setIsArtifactPreviewLoading] = useState(false);
-  const [sessions, setSessions] = useState<SessionProfile[]>([]);
-  const [sessionWindow, setSessionWindow] = useState<SessionWindowState>({ active: false });
-  const [schedules, setSchedules] = useState<ScheduledJob[]>([]);
-  const [releaseNotesPath, setReleaseNotesPath] = useState<string | null>(null);
+  const [retryRunId, setRetryRunId] = useState<string | null>(null);
   const [releaseNotesContent, setReleaseNotesContent] = useState<string | null>(null);
-  const [embeddedPreviewState, setEmbeddedPreviewState] = useState<EmbeddedPreviewState>("idle");
-  const [embeddedPreviewError, setEmbeddedPreviewError] = useState<string | null>(null);
-  const [loginSessionName, setLoginSessionName] = useState("Default login");
-  const [loginUrl, setLoginUrl] = useState("https://example.com/login");
-  const [scheduleDraft, setScheduleDraft] = useState<SaveSchedulePayload>({
-    ...createDefaultScheduleDraft(defaultConfig)
+  const {
+    sessions,
+    sessionWindow,
+    schedules,
+    scheduleHealth,
+    isScheduleHealthLoading,
+    loginSessionName,
+    setLoginSessionName,
+    loginUrl,
+    setLoginUrl,
+    healthCheckUrl,
+    setHealthCheckUrl,
+    expectedHealthUrl,
+    setExpectedHealthUrl,
+    expectedHealthSelector,
+    setExpectedHealthSelector,
+    checkingSessionId,
+    scheduleDraft,
+    setScheduleDraft,
+    refreshScheduleHealth,
+    applySessionUpdate,
+    applyScheduleUpdate,
+    openLoginSession,
+    checkSessionHealth,
+    editSessionHealth,
+    closeLoginSession,
+    deleteSession,
+    saveSchedule,
+    resetScheduleEditor,
+    editSchedule,
+    toggleScheduleEnabled,
+    runScheduleNow,
+    deleteSchedule,
+    toggleWeekday
+  } = useSessionScheduleState({
+    scraperAPI,
+    hasDesktopAPI,
+    config,
+    setConfig,
+    setStatusMessage
   });
-  const embeddedPreviewRef = useRef<HTMLElement | null>(null);
-  const selectRun = useCallback((run: StoredRun) => {
-    setRecentRuns((current) => upsertRecentRun(current, run));
-    setSelectedRunId(run.id);
-  }, []);
+  const {
+    recentRuns,
+    runHistoryPage,
+    runHistoryTotal,
+    runHistoryPageCount,
+    isRunHistoryLoading,
+    isRunHistoryCleanupRunning,
+    runHistoryRetention,
+    setRunHistoryRetention,
+    setSelectedRunId,
+    selectedRun,
+    hasSavedRuns,
+    selectRun,
+    loadRunHistory,
+    saveRunHistoryRetention,
+    applyRunHistoryRetention,
+    deleteRunHistory
+  } = useRunHistoryState({ scraperAPI, hasDesktopAPI, setStatusMessage });
+  const {
+    selectedRunManifest,
+    isRunManifestLoading,
+    selectedRunReportBundle,
+    isRunReportBundleLoading,
+    manifestInspectorMode,
+    setManifestInspectorMode,
+    reportExportRunId,
+    manifestConfigSummary,
+    manifestJson,
+    availableReportFiles,
+    exportSelectedRunReport
+  } = useSelectedRunDetailsState({ scraperAPI, selectedRun, setStatusMessage });
+  const {
+    artifactQuery,
+    setArtifactQuery,
+    pageArtifactFilter,
+    setPageArtifactFilter,
+    assetArtifactFilter,
+    setAssetArtifactFilter,
+    assetDisplayMode,
+    setAssetDisplayMode,
+    selectedArtifact,
+    setSelectedArtifact,
+    artifactPreview,
+    isArtifactPreviewLoading,
+    selectedRunPages,
+    selectedRunAssets,
+    selectedPageArtifact,
+    selectedAssetArtifact,
+    pageArtifactCounts,
+    assetArtifactCounts,
+    filteredRunPages,
+    filteredRunAssets,
+    filteredVisualAssetCount
+  } = useArtifactBrowserState({
+    scraperAPI,
+    selectedRun,
+    selectedRunManifest,
+    activeRunId: progress?.runId,
+    livePages: pages,
+    liveAssets: assets
+  });
+  const {
+    siteTimelineSummary,
+    timelineFilter,
+    setTimelineFilter,
+    timelineSort,
+    setTimelineSort,
+    timelinePresetName,
+    setTimelinePresetName,
+    saveTimelinePreset,
+    timelinePresets,
+    activeTimelinePresetId,
+    applyTimelinePreset,
+    deleteTimelinePreset,
+    filteredTimelineEntries,
+    compareRun,
+    setCompareRunId,
+    comparableRuns,
+    isCompareRunManifestLoading,
+    compareRunManifest,
+    compareDeltaCards,
+    compareSummary
+  } = useRunTimelineState({
+    scraperAPI,
+    selectedRun,
+    selectedRunManifest,
+    selectedRunPages,
+    selectedRunAssets,
+    recentRuns,
+    setStatusMessage
+  });
 
   useEffect(() => {
     if (!hasDesktopAPI) {
       return;
     }
-
-    void Promise.all([
-      scraperAPI.getRecentRuns(),
-      scraperAPI.listSessions(),
-      scraperAPI.getSessionWindowState(),
-      scraperAPI.listSchedules()
-    ]).then(([runs, sessionProfiles, sessionState, savedSchedules]) => {
-      setRecentRuns(runs);
-      setSelectedRunId((current) => current ?? runs[0]?.id ?? null);
-      setSessions(sessionProfiles);
-      setSessionWindow(sessionState);
-      setSchedules(savedSchedules.map((schedule) => withScheduleDefaults(schedule)));
-    });
-
     return scraperAPI.onScrapeEvent((event: ScrapeEvent) => {
       if (event.type === "run-started") {
         setIsRunning(true);
@@ -214,105 +275,50 @@ function AppShell() {
         setStatusMessage("Run stopped.");
         selectRun(event.run);
       } else if (event.type === "session-updated") {
-        setSessions(event.sessions);
-        setSessionWindow(event.sessionWindow);
+        applySessionUpdate(event.sessions, event.sessionWindow);
       } else if (event.type === "schedule-updated") {
-        setSchedules(event.schedules.map((schedule) => withScheduleDefaults(schedule)));
+        applyScheduleUpdate(event.schedules);
       }
     });
-  }, [config.maxPages, hasDesktopAPI, scraperAPI, selectRun]);
+  }, [applyScheduleUpdate, applySessionUpdate, config.maxPages, hasDesktopAPI, scraperAPI, selectRun]);
 
   useEffect(() => {
     if (typeof scraperAPI.getReleaseNotes !== "function") {
-      setReleaseNotesPath(null);
       setReleaseNotesContent("Restart the desktop app to load the in-app release notes panel.");
       return;
     }
 
     void scraperAPI.getReleaseNotes().then((document) => {
-      setReleaseNotesPath(document.path);
       setReleaseNotesContent(document.content);
     });
   }, [scraperAPI]);
 
-  const embeddedPreviewUrl = useMemo(() => progress?.currentUrl ?? config.startUrl, [config.startUrl, progress?.currentUrl]);
-  const embeddedPreviewTarget = useMemo(() => normalizePreviewableUrl(embeddedPreviewUrl), [embeddedPreviewUrl]);
+  const currentPageUrl = useMemo(() => progress?.currentUrl ?? config.startUrl, [config.startUrl, progress?.currentUrl]);
+  const currentPageTarget = useMemo(() => normalizePreviewableUrl(currentPageUrl), [currentPageUrl]);
 
-  useEffect(() => {
-    if (!hasDesktopAPI || config.browserDisplayMode !== "embedded-preview") {
-      setEmbeddedPreviewState("idle");
-      setEmbeddedPreviewError(null);
-      return;
-    }
-
-    if (!embeddedPreviewTarget) {
-      setEmbeddedPreviewState("error");
-      setEmbeddedPreviewError("This page cannot be previewed here yet. Use a normal http or https URL.");
-      return;
-    }
-
-    setEmbeddedPreviewState("loading");
-    setEmbeddedPreviewError(null);
-  }, [config.browserDisplayMode, embeddedPreviewTarget, hasDesktopAPI]);
-
-  useEffect(() => {
-    const webview = embeddedPreviewRef.current as
-      | (HTMLElement & {
-          reload?: () => void;
-          addEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
-          removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
-        })
-      | null;
-
-    if (!webview || !hasDesktopAPI) {
-      return;
-    }
-
-    const handleStart = () => {
-      setEmbeddedPreviewState("loading");
-      setEmbeddedPreviewError(null);
-    };
-    const handleReady = () => {
-      setEmbeddedPreviewState("ready");
-      setEmbeddedPreviewError(null);
-    };
-    const handleStop = () => {
-      setEmbeddedPreviewState((current) => (current === "loading" ? "ready" : current));
-    };
-    const handleFail = (rawEvent: Event) => {
-      const event = rawEvent as Event & { errorCode?: number; errorDescription?: string };
-      if (event.errorCode === -3) {
-        return;
-      }
-      setEmbeddedPreviewState("error");
-      setEmbeddedPreviewError(event.errorDescription ?? "The embedded preview could not load this page.");
-    };
-
-    webview.addEventListener("did-start-loading", handleStart);
-    webview.addEventListener("dom-ready", handleReady);
-    webview.addEventListener("did-stop-loading", handleStop);
-    webview.addEventListener("did-fail-load", handleFail);
-
-    return () => {
-      webview.removeEventListener("did-start-loading", handleStart);
-      webview.removeEventListener("dom-ready", handleReady);
-      webview.removeEventListener("did-stop-loading", handleStop);
-      webview.removeEventListener("did-fail-load", handleFail);
-    };
-  }, [hasDesktopAPI]);
-
-  const latestScreenshot = useMemo(() => pages.find((page) => page.screenshotPath)?.screenshotPath, [pages]);
-  const deferredArtifactQuery = useDeferredValue(artifactQuery.trim().toLowerCase());
+  const latestScreenshotUrl = useMemo(() => {
+    const latestScreenshot = pages.find((page) => page.screenshotPath);
+    return latestScreenshot?.screenshotPath
+      ? createRunArtifactUrl(latestScreenshot.runId, pageArtifactId(latestScreenshot.id, "screenshot"))
+      : undefined;
+  }, [pages]);
   const currentCounts = progress?.counts ?? defaultCounts;
   const progressRatio = progress ? Math.min(progress.visited / Math.max(progress.pageTarget, 1), 1) : 0;
+  const tcdbFamilyExpansion = resolveTcdbFamilyExpansion(config, config.scrapeMode === "tcdb-data-lake");
   const liveTcdb = progress?.tcdb ?? null;
   const liveTcdbChildSets = liveTcdb?.childSets.slice(0, 8) ?? [];
-  const selectedRun = useMemo(
-    () => recentRuns.find((run) => run.id === selectedRunId) ?? recentRuns[0] ?? null,
-    [recentRuns, selectedRunId]
-  );
-  const hasSavedRuns = recentRuns.length > 0;
+  const liveUrlRuleSkips = progress?.urlRuleSummary?.skipped ?? [];
+  const urlRuleValidationError = useMemo(() => {
+    try {
+      validateUrlRuleSettings(config.urlRules);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : "URL rules are invalid.";
+    }
+  }, [config.urlRules]);
   const selectedContentCount = Object.values(config.contentTypes).filter(Boolean).length;
+  const openAiPricing = getOpenAiPricingStatus();
+  const pricingAgeLabel = openAiPricing.ageDays == null ? "an unknown age" : `${openAiPricing.ageDays} days old`;
   const runReadiness = useMemo(
     () => [
       {
@@ -354,79 +360,7 @@ function AppShell() {
     }
     return normalized.length > 1800 ? `${normalized.slice(0, 1800).trimEnd()}...` : normalized;
   }, [releaseNotesContent]);
-  const embeddedPreviewStatusLabel = useMemo(() => {
-    if (config.browserDisplayMode !== "embedded-preview") {
-      return latestScreenshot ? "Saved" : "Pending";
-    }
-    switch (embeddedPreviewState) {
-      case "loading":
-        return "Loading";
-      case "ready":
-        return "Live";
-      case "error":
-        return latestScreenshot ? "Fallback" : "Needs attention";
-      default:
-        return "Embedded";
-    }
-  }, [config.browserDisplayMode, embeddedPreviewState, latestScreenshot]);
-  const selectedTimelineSiteKey = useMemo(
-    () => (selectedRun ? createTimelineSiteKey(selectedRun) : null),
-    [selectedRun]
-  );
-  useEffect(() => {
-    if (!selectedRun) {
-      setSelectedRunManifest(null);
-      setIsRunManifestLoading(false);
-      setSelectedRunReportBundle(null);
-      setIsRunReportBundleLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    setIsRunManifestLoading(true);
-    setIsRunReportBundleLoading(true);
-
-    void Promise.all([
-      scraperAPI.getRunManifest(selectedRun.rootOutputDir),
-      scraperAPI.getRunReportBundle(selectedRun.rootOutputDir)
-    ])
-      .then(([manifest, reportBundle]) => {
-        if (cancelled) {
-          return;
-        }
-        setSelectedRunManifest(manifest);
-        setSelectedRunReportBundle(reportBundle);
-        setIsRunManifestLoading(false);
-        setIsRunReportBundleLoading(false);
-      })
-      .catch(() => {
-        if (cancelled) {
-          return;
-        }
-        setSelectedRunManifest(null);
-        setSelectedRunReportBundle(null);
-        setIsRunManifestLoading(false);
-        setIsRunReportBundleLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [scraperAPI, selectedRun]);
-
-  useEffect(() => {
-    if (!selectedTimelineSiteKey) {
-      setTimelinePresets([]);
-      setActiveTimelinePresetId(null);
-      return;
-    }
-
-    const presets = loadTimelinePresets(selectedTimelineSiteKey);
-    setTimelinePresets(presets);
-    setActiveTimelinePresetId(null);
-    setTimelinePresetName("");
-  }, [selectedTimelineSiteKey]);
-
+  const latestCaptureStatusLabel = latestScreenshotUrl ? "Saved" : "Pending";
   const scheduleRunLookup = useMemo(() => {
     const lookup = new Map<string, StoredRun[]>();
     for (const run of recentRuns) {
@@ -439,461 +373,7 @@ function AppShell() {
     }
     return lookup;
   }, [recentRuns]);
-  const comparableRuns = useMemo(() => {
-    if (!selectedRun) {
-      return [];
-    }
-    return recentRuns.filter(
-      (run) => run.id !== selectedRun.id && (run.siteLabel === selectedRun.siteLabel || run.startUrl === selectedRun.startUrl)
-    );
-  }, [recentRuns, selectedRun]);
-  const siteTimelineRuns = useMemo(() => {
-    if (!selectedRun) {
-      return [];
-    }
-    return sortRunsByStartedAt(
-      recentRuns.filter((run) => run.siteLabel === selectedRun.siteLabel || run.startUrl === selectedRun.startUrl)
-    );
-  }, [recentRuns, selectedRun]);
-  const siteTimelineEntries = useMemo<TimelineEntry[]>(() => {
-    return siteTimelineRuns.map((run, index) => {
-      const previousRun = siteTimelineRuns[index + 1] ?? null;
-      const pageDelta = previousRun ? run.counts.pages - previousRun.counts.pages : 0;
-      const assetDelta = previousRun ? run.counts.assets - previousRun.counts.assets : 0;
-      const imageDelta = previousRun ? run.counts.images - previousRun.counts.images : 0;
-      const audioDelta = previousRun ? run.counts.audio - previousRun.counts.audio : 0;
-      const videoDelta = previousRun ? run.counts.video - previousRun.counts.video : 0;
-      const hasNewMedia = imageDelta > 0 || audioDelta > 0 || videoDelta > 0;
-      const hasBigChange = Math.abs(pageDelta) >= 5 || Math.abs(assetDelta) >= 10;
-      return {
-        run,
-        previousRun,
-        pageDelta,
-        assetDelta,
-        imageDelta,
-        audioDelta,
-        videoDelta,
-        hasNewMedia,
-        hasBigChange
-      };
-    });
-  }, [siteTimelineRuns]);
-  const filteredTimelineEntries = useMemo(() => {
-    const filtered = siteTimelineEntries.filter((entry) => {
-      switch (timelineFilter) {
-        case "failed":
-          return entry.run.status === "failed";
-        case "new-media":
-          return entry.hasNewMedia;
-        case "big-change":
-          return entry.hasBigChange;
-        default:
-          return true;
-      }
-    });
-
-    if (timelineSort === "oldest") {
-      return [...filtered].sort((a, b) => new Date(a.run.startedAt).getTime() - new Date(b.run.startedAt).getTime());
-    }
-
-    if (timelineSort === "largest-shift") {
-      return [...filtered].sort((a, b) => {
-        const aMagnitude = Math.abs(a.assetDelta) + Math.abs(a.pageDelta);
-        const bMagnitude = Math.abs(b.assetDelta) + Math.abs(b.pageDelta);
-        return bMagnitude - aMagnitude;
-      });
-    }
-
-    return filtered;
-  }, [siteTimelineEntries, timelineFilter, timelineSort]);
-  const compareRun = useMemo(
-    () => comparableRuns.find((run) => run.id === compareRunId) ?? comparableRuns[0] ?? null,
-    [comparableRuns, compareRunId]
-  );
-  const selectedRunPages = useMemo(() => {
-    if (selectedRunManifest && selectedRun && selectedRunManifest.run.id === selectedRun.id) {
-      return selectedRunManifest.pages;
-    }
-    if (selectedRun?.id && progress?.runId === selectedRun.id) {
-      return pages;
-    }
-    return [];
-  }, [pages, progress?.runId, selectedRun, selectedRunManifest]);
-  const selectedRunAssets = useMemo(() => {
-    if (selectedRunManifest && selectedRun && selectedRunManifest.run.id === selectedRun.id) {
-      return selectedRunManifest.assets;
-    }
-    if (selectedRun?.id && progress?.runId === selectedRun.id) {
-      return assets;
-    }
-    return [];
-  }, [assets, progress?.runId, selectedRun, selectedRunManifest]);
-  const selectedPageArtifact = useMemo(
-    () => (selectedArtifact?.kind === "page" ? selectedRunPages.find((page) => page.id === selectedArtifact.id) ?? null : null),
-    [selectedArtifact, selectedRunPages]
-  );
-  const selectedAssetArtifact = useMemo(
-    () => (selectedArtifact?.kind === "asset" ? selectedRunAssets.find((asset) => asset.id === selectedArtifact.id) ?? null : null),
-    [selectedArtifact, selectedRunAssets]
-  );
-  const pageArtifactCounts = useMemo(
-    () => ({
-      all: selectedRunPages.length,
-      "with-summary": selectedRunPages.filter((page) => Boolean(page.summaryFilePath)).length,
-      "with-screenshot": selectedRunPages.filter((page) => Boolean(page.screenshotPath)).length
-    }),
-    [selectedRunPages]
-  );
-  const assetArtifactCounts = useMemo(
-    () => ({
-      all: selectedRunAssets.length,
-      images: selectedRunAssets.filter((asset) => asset.type === "images").length,
-      documents: selectedRunAssets.filter((asset) => asset.type === "documents").length,
-      audio: selectedRunAssets.filter((asset) => asset.type === "audio").length,
-      video: selectedRunAssets.filter((asset) => asset.type === "video").length,
-      enriched: selectedRunAssets.filter((asset) => hasAssetExtras(asset)).length,
-      "saved-only": selectedRunAssets.filter((asset) => asset.status === "saved").length
-    }),
-    [selectedRunAssets]
-  );
-  const filteredRunPages = useMemo(
-    () =>
-      selectedRunPages.filter(
-        (page) => pageMatchesFilter(page, pageArtifactFilter) && pageMatchesQuery(page, deferredArtifactQuery)
-      ),
-    [deferredArtifactQuery, pageArtifactFilter, selectedRunPages]
-  );
-  const filteredRunAssets = useMemo(
-    () =>
-      selectedRunAssets.filter(
-        (asset) => assetMatchesFilter(asset, assetArtifactFilter) && assetMatchesQuery(asset, deferredArtifactQuery)
-      ),
-    [assetArtifactFilter, deferredArtifactQuery, selectedRunAssets]
-  );
-  const filteredVisualAssetCount = useMemo(
-    () => filteredRunAssets.filter((asset) => Boolean(pickAssetVisualPath(asset))).length,
-    [filteredRunAssets]
-  );
-  const manifestConfigSummary = useMemo(() => {
-    if (!selectedRunManifest) {
-      return null;
-    }
-
-    const manifestConfig = normalizeScrapeConfig(selectedRunManifest.config);
-    const enabledContent = contentOptions
-      .filter((option) => manifestConfig.contentTypes[option.key])
-      .map((option) => option.label);
-    const enabledEnrichment = enrichmentOptions
-      .filter((option) => manifestConfig.enrichment[option.key])
-      .map((option) => option.label);
-
-    return {
-      mode: formatScrapeMode(manifestConfig.scrapeMode),
-      domains: formatAllowedDomains(manifestConfig.allowedDomains),
-      content: formatEnabledItems(enabledContent),
-      enrichment: formatEnabledItems(enabledEnrichment),
-      rules: [
-        manifestConfig.respectRobots ? "Respect robots.txt" : "Robots rules overridden",
-        manifestConfig.avoidTrackers ? "Skip ads and trackers" : "Trackers allowed",
-        manifestConfig.captureScreenshots ? "Screenshots on" : "Screenshots off"
-      ].join(", "),
-      crawl: [
-        `${manifestConfig.maxPages} page target`,
-        `${manifestConfig.crawlDelayMs} ms delay`,
-        `${manifestConfig.paginationMode} pagination`,
-        `${manifestConfig.pageRescrapeMode} page revisit`,
-        `${manifestConfig.assetDeduplicationMode} asset dedupe`
-      ].join(", "),
-      browser: `${formatBrowserDisplayMode(manifestConfig.browserDisplayMode)}${manifestConfig.waitForSelector ? `, waits for ${manifestConfig.waitForSelector}` : ""}`,
-      session: manifestConfig.sessionProfileId ? `Saved session ${manifestConfig.sessionProfileId}` : "No saved login session",
-      provider: `${formatApiProvider(manifestConfig.apiProvider)}${manifestConfig.useLocalFallbacks ? " with local fallback" : ""}`,
-      budget: manifestConfig.apiProvider === "openai"
-        ? manifestConfig.openAiBudget.enabled
-          ? `Budget on: OCR ${manifestConfig.openAiBudget.maxOcrCallsPerRun}, tags ${manifestConfig.openAiBudget.maxTagCallsPerRun}, summaries ${manifestConfig.openAiBudget.maxSummaryCallsPerRun}, transcripts ${manifestConfig.openAiBudget.maxTranscriptionsPerRun}`
-          : "Budget off: process everything selected"
-        : "Budget controls not in use"
-    };
-  }, [selectedRunManifest]);
-  const manifestJson = useMemo(
-    () => (selectedRunManifest ? JSON.stringify(selectedRunManifest, null, 2) : null),
-    [selectedRunManifest]
-  );
-  const availableReportFiles = useMemo(
-    () => selectedRunReportBundle?.files.filter((file) => file.exists) ?? [],
-    [selectedRunReportBundle]
-  );
-  const compareDeltaCards = useMemo<CompareDeltaItem[]>(
-    () =>
-      selectedRun && compareRun
-        ? [
-            { label: "Pages", value: selectedRun.counts.pages - compareRun.counts.pages },
-            { label: "Assets", value: selectedRun.counts.assets - compareRun.counts.assets },
-            { label: "Images", value: selectedRun.counts.images - compareRun.counts.images },
-            { label: "Documents", value: selectedRun.counts.documents - compareRun.counts.documents },
-            { label: "Audio", value: selectedRun.counts.audio - compareRun.counts.audio },
-            { label: "Video", value: selectedRun.counts.video - compareRun.counts.video }
-          ]
-        : [],
-    [compareRun, selectedRun]
-  );
-  const compareSummary = useMemo(() => {
-    if (!compareRun) {
-      return null;
-    }
-
-    const basePages = compareRunManifest?.pages ?? [];
-    const baseAssets = compareRunManifest?.assets ?? [];
-
-    const currentPageByUrl = new Map(selectedRunPages.map((page) => [page.url, page]));
-    const basePageByUrl = new Map(basePages.map((page) => [page.url, page]));
-    const currentAssetByKey = new Map(selectedRunAssets.map((asset) => [assetComparisonKey(asset), asset]));
-    const baseAssetByKey = new Map(baseAssets.map((asset) => [assetComparisonKey(asset), asset]));
-
-    const newPages = selectedRunPages.filter((page) => !basePageByUrl.has(page.url));
-    const missingPages = basePages.filter((page) => !currentPageByUrl.has(page.url));
-    const changedPages = selectedRunPages.filter((page) => {
-      const baseline = basePageByUrl.get(page.url);
-      if (!baseline) {
-        return false;
-      }
-      return (
-        baseline.textLength !== page.textLength ||
-        baseline.counts.images !== page.counts.images ||
-        baseline.counts.documents !== page.counts.documents ||
-        baseline.counts.audio !== page.counts.audio ||
-        baseline.counts.video !== page.counts.video ||
-        Boolean(baseline.summaryFilePath) !== Boolean(page.summaryFilePath)
-      );
-    });
-
-    const newAssets = selectedRunAssets.filter((asset) => !baseAssetByKey.has(assetComparisonKey(asset)));
-    const missingAssets = baseAssets.filter((asset) => !currentAssetByKey.has(assetComparisonKey(asset)));
-    const changedAssets = selectedRunAssets.filter((asset) => {
-      const baseline = baseAssetByKey.get(assetComparisonKey(asset));
-      if (!baseline) {
-        return false;
-      }
-      return (
-        baseline.status !== asset.status ||
-        (baseline.sizeBytes ?? 0) !== (asset.sizeBytes ?? 0) ||
-        Boolean(baseline.enrichment?.transcriptPath) !== Boolean(asset.enrichment?.transcriptPath) ||
-        Boolean(baseline.enrichment?.ocrPath) !== Boolean(asset.enrichment?.ocrPath) ||
-        Boolean(baseline.enrichment?.tagsPath) !== Boolean(asset.enrichment?.tagsPath) ||
-        Boolean(baseline.enrichment?.thumbnailPaths?.length) !== Boolean(asset.enrichment?.thumbnailPaths?.length)
-      );
-    });
-
-    return {
-      newPages: newPages.slice(0, 6),
-      missingPages: missingPages.slice(0, 6),
-      changedPages: changedPages.slice(0, 6),
-      newAssets: newAssets.slice(0, 6),
-      missingAssets: missingAssets.slice(0, 6),
-      changedAssets: changedAssets.slice(0, 6)
-    };
-  }, [compareRun, compareRunManifest, selectedRunAssets, selectedRunPages]);
-  const siteTimelineSummary = useMemo(() => {
-    if (siteTimelineEntries.length === 0) {
-      return null;
-    }
-    const newest = siteTimelineEntries[0].run;
-    const oldest = siteTimelineEntries[siteTimelineEntries.length - 1].run;
-    return {
-      runCount: siteTimelineEntries.length,
-      filteredCount: filteredTimelineEntries.length,
-      newest,
-      oldest,
-      pageDelta: newest.counts.pages - oldest.counts.pages,
-      assetDelta: newest.counts.assets - oldest.counts.assets
-    };
-  }, [filteredTimelineEntries.length, siteTimelineEntries]);
-
-  useEffect(() => {
-    if (!selectedRun) {
-      setCompareRunId("");
-      return;
-    }
-    setCompareRunId((current) => {
-      if (current && comparableRuns.some((run) => run.id === current)) {
-        return current;
-      }
-      return comparableRuns[0]?.id ?? "";
-    });
-  }, [comparableRuns, selectedRun]);
-
-  useEffect(() => {
-    if (!activeTimelinePresetId) {
-      return;
-    }
-
-    const activePreset = timelinePresets.find((preset) => preset.id === activeTimelinePresetId);
-    if (!activePreset || activePreset.filter !== timelineFilter || activePreset.sort !== timelineSort) {
-      setActiveTimelinePresetId(null);
-    }
-  }, [activeTimelinePresetId, timelineFilter, timelinePresets, timelineSort]);
-
-  useEffect(() => {
-    if (!compareRun) {
-      setCompareRunManifest(null);
-      setIsCompareRunManifestLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    setIsCompareRunManifestLoading(true);
-
-    void scraperAPI
-      .getRunManifest(compareRun.rootOutputDir)
-      .then((manifest) => {
-        if (cancelled) {
-          return;
-        }
-        setCompareRunManifest(manifest);
-        setIsCompareRunManifestLoading(false);
-      })
-      .catch(() => {
-        if (cancelled) {
-          return;
-        }
-        setCompareRunManifest(null);
-        setIsCompareRunManifestLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [compareRun, scraperAPI]);
-
-  useEffect(() => {
-    if (filteredRunPages.length > 0) {
-      setSelectedArtifact((current) =>
-        current?.kind === "page" && filteredRunPages.some((page) => page.id === current.id)
-          ? current
-          : { kind: "page", id: filteredRunPages[0].id }
-      );
-      return;
-    }
-    if (filteredRunAssets.length > 0) {
-      setSelectedArtifact((current) =>
-        current?.kind === "asset" && filteredRunAssets.some((asset) => asset.id === current.id)
-          ? current
-          : { kind: "asset", id: filteredRunAssets[0].id }
-      );
-      return;
-    }
-    setSelectedArtifact(null);
-  }, [filteredRunAssets, filteredRunPages]);
-
-  useEffect(() => {
-    if (!selectedArtifact) {
-      setArtifactPreview(null);
-      setIsArtifactPreviewLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    setIsArtifactPreviewLoading(true);
-
-    async function loadArtifactPreview(): Promise<void> {
-      const artifactSelection = selectedArtifact;
-      if (!artifactSelection) {
-        if (!cancelled) {
-          setArtifactPreview(null);
-          setIsArtifactPreviewLoading(false);
-        }
-        return;
-      }
-
-      if (artifactSelection.kind === "page") {
-        const page = selectedRunPages.find((entry) => entry.id === artifactSelection.id);
-        if (!page) {
-          if (!cancelled) {
-            setArtifactPreview(null);
-            setIsArtifactPreviewLoading(false);
-          }
-          return;
-        }
-
-        const [summaryText, pageText, metadataText] = await Promise.all([
-          page.summaryFilePath ? scraperAPI.readTextSnippet(page.summaryFilePath, 1200) : Promise.resolve(null),
-          scraperAPI.readTextSnippet(page.textFilePath, 1200),
-          scraperAPI.readTextSnippet(page.metadataFilePath, 900)
-        ]);
-
-        if (cancelled) {
-          return;
-        }
-
-        setArtifactPreview({
-          title: page.title,
-          primaryLabel: summaryText ? "Summary preview" : "Page text preview",
-          primaryText: summaryText ?? pageText ?? "No saved page text preview available.",
-          secondaryLabel: metadataText ? "Metadata preview" : undefined,
-          secondaryText: metadataText ?? undefined,
-          visualPath: page.screenshotPath
-        });
-        setIsArtifactPreviewLoading(false);
-        return;
-      }
-
-      const asset = selectedRunAssets.find((entry) => entry.id === artifactSelection.id);
-      if (!asset) {
-        if (!cancelled) {
-          setArtifactPreview(null);
-          setIsArtifactPreviewLoading(false);
-        }
-        return;
-      }
-
-      const [transcriptText, ocrText, tagsText] = await Promise.all([
-        asset.enrichment?.transcriptPath ? scraperAPI.readTextSnippet(asset.enrichment.transcriptPath, 1200) : Promise.resolve(null),
-        asset.enrichment?.ocrPath ? scraperAPI.readTextSnippet(asset.enrichment.ocrPath, 1200) : Promise.resolve(null),
-        asset.enrichment?.tagsPath ? scraperAPI.readTextSnippet(asset.enrichment.tagsPath, 900) : Promise.resolve(null)
-      ]);
-
-      if (cancelled) {
-        return;
-      }
-
-      const primary = transcriptText
-        ? { label: "Transcript preview", text: transcriptText }
-        : ocrText
-          ? { label: "OCR preview", text: ocrText }
-          : tagsText
-            ? { label: "Tags preview", text: tagsText }
-            : { label: "Artifact note", text: asset.reason ?? "No inline text preview is available for this asset yet." };
-      const secondary = transcriptText && tagsText
-        ? { label: "Tags preview", text: tagsText }
-        : transcriptText && ocrText
-          ? { label: "OCR preview", text: ocrText }
-          : ocrText && tagsText
-            ? { label: "Tags preview", text: tagsText }
-            : undefined;
-
-      setArtifactPreview({
-        title: asset.url,
-        primaryLabel: primary.label,
-        primaryText: primary.text,
-        secondaryLabel: secondary?.label,
-        secondaryText: secondary?.text,
-        visualPath: pickAssetVisualPath(asset)
-      });
-      setIsArtifactPreviewLoading(false);
-    }
-
-    void loadArtifactPreview().catch(() => {
-      if (cancelled) {
-        return;
-      }
-      setArtifactPreview(null);
-      setIsArtifactPreviewLoading(false);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [scraperAPI, selectedArtifact, selectedRunAssets, selectedRunPages]);
-
+  const scheduleHealthLookup = useMemo(() => new Map(scheduleHealth.map((report) => [report.scheduleId, report])), [scheduleHealth]);
   const openAiEstimate = useMemo(() => {
     const active = config.apiProvider === "openai";
     const budgetEnabled = config.openAiBudget.enabled;
@@ -1050,6 +530,52 @@ function AppShell() {
     }));
   };
 
+  const updateCloudEnrichment = (updates: Partial<CloudEnrichmentSettings>) => {
+    setConfig((current) => ({
+      ...current,
+      cloudEnrichment: {
+        ...current.cloudEnrichment,
+        ...updates
+      }
+    }));
+  };
+
+  const toggleCloudEnrichmentConsent = () => {
+    setConfig((current) => {
+      const allowCloudEnrichment = !current.cloudEnrichment.allowCloudEnrichment;
+      const startOrigin = normalizeCloudEnrichmentOrigin(current.startUrl);
+      return {
+        ...current,
+        cloudEnrichment: {
+          ...current.cloudEnrichment,
+          allowCloudEnrichment,
+          allowedOrigins:
+            allowCloudEnrichment && current.cloudEnrichment.allowedOrigins.length === 0 && startOrigin
+              ? [startOrigin]
+              : current.cloudEnrichment.allowedOrigins
+        }
+      };
+    });
+  };
+
+  const updateCloudOrigins = (value: string) => {
+    updateCloudEnrichment({
+      allowedOrigins: [...new Set(value.split(",").map((origin) => origin.trim()).filter(Boolean))]
+    });
+  };
+
+  const toggleCloudRedactionPattern = (pattern: CloudRedactionPattern) => {
+    setConfig((current) => ({
+      ...current,
+      cloudEnrichment: {
+        ...current.cloudEnrichment,
+        redactionPatterns: current.cloudEnrichment.redactionPatterns.includes(pattern)
+          ? current.cloudEnrichment.redactionPatterns.filter((currentPattern) => currentPattern !== pattern)
+          : [...current.cloudEnrichment.redactionPatterns, pattern]
+      }
+    }));
+  };
+
   const updateBudget = (key: keyof OpenAIBudgetSettings, value: number) => {
     setConfig((current) => ({
       ...current,
@@ -1116,34 +642,67 @@ function AppShell() {
     );
   };
 
-  const reloadEmbeddedPreview = () => {
-    const webview = embeddedPreviewRef.current as { reload?: () => void } | null;
-    if (!webview?.reload) {
-      setStatusMessage("Embedded preview is not ready to refresh yet.");
-      return;
-    }
-    webview.reload();
-    setEmbeddedPreviewState("loading");
-    setEmbeddedPreviewError(null);
-    setStatusMessage("Refreshing embedded preview...");
+  const updateUrlRules = (field: keyof NonNullable<ScrapeJobConfig["urlRules"]>, value: string) => {
+    setConfig((current) => ({
+      ...current,
+      urlRules: {
+        ...DEFAULT_URL_RULE_SETTINGS,
+        ...(current.urlRules ?? {}),
+        [field]: parseRuleLines(value)
+      }
+    }));
   };
 
-  const openEmbeddedPreviewExternally = async () => {
-    if (!embeddedPreviewTarget) {
-      setStatusMessage("No preview URL is ready to open yet.");
+  const openCurrentPageExternally = async () => {
+    if (!currentPageTarget) {
+      setStatusMessage("No valid http or https page is ready to open yet.");
       return;
     }
-    const opened = await scraperAPI.openExternalUrl(embeddedPreviewTarget);
-    setStatusMessage(opened ? "Opened the current preview page in your default browser." : "Unable to open the current preview page.");
+    const opened = await scraperAPI.openExternalUrl(currentPageTarget);
+    setStatusMessage(opened ? "Opened the current page in your default browser." : "Unable to open the current page.");
+  };
+
+  const runPreflight = async (): Promise<{ report: ScrapePreflightReport; normalizedConfig: ScrapeJobConfig } | null> => {
+    if (urlRuleValidationError) {
+      setStatusMessage(`Fix URL rules before running preflight: ${urlRuleValidationError}`);
+      return null;
+    }
+    const normalizedConfig = normalizeScrapeConfig(config);
+    const preparedConfig = {
+      ...normalizedConfig,
+      sessionProfileId: normalizedConfig.sessionProfileId || undefined
+    };
+    setIsPreflightRunning(true);
+    setStatusMessage("Running preflight checks before Chrome starts...");
+    try {
+      const report = await scraperAPI.runPreflight(preparedConfig);
+      setPreflightReport(report);
+      const errors = report.checks.filter((check) => check.status === "error").length;
+      const warnings = report.checks.filter((check) => check.status === "warning").length;
+      setStatusMessage(
+        errors > 0
+          ? `Preflight found ${errors} blocking issue${errors === 1 ? "" : "s"}. Fix them before starting.`
+          : warnings > 0
+            ? `Preflight passed with ${warnings} warning${warnings === 1 ? "" : "s"}. Review them, then start when ready.`
+            : "Preflight passed. This run is ready to start."
+      );
+      return { report, normalizedConfig: preparedConfig };
+    } catch (error) {
+      setPreflightReport(null);
+      setStatusMessage(error instanceof Error ? `Preflight could not complete: ${error.message}` : "Preflight could not complete.");
+      return null;
+    } finally {
+      setIsPreflightRunning(false);
+    }
   };
 
   const startRun = async () => {
-    setStatusMessage("Preparing scrape run...");
-    const normalizedConfig = normalizeScrapeConfig(config);
-    const result = await scraperAPI.startJob({
-      ...normalizedConfig,
-      sessionProfileId: normalizedConfig.sessionProfileId || undefined
-    });
+    const preflight = await runPreflight();
+    if (!preflight || !preflight.report.canStart) {
+      return;
+    }
+    setStatusMessage("Preflight passed. Preparing scrape run...");
+    const result = await scraperAPI.startJob(preflight.normalizedConfig);
     if (!result.ok) {
       setStatusMessage(result.error ?? "Unable to start scrape run.");
     }
@@ -1156,200 +715,54 @@ function AppShell() {
     }
   };
 
-  const openLoginSession = async () => {
-    const profile = await scraperAPI.openLoginSession({
-      name: loginSessionName,
-      loginUrl,
-      existingProfileId: config.sessionProfileId || undefined
-    });
-    setConfig((current) => ({
-      ...current,
-      sessionProfileId: profile.id
-    }));
-    setStatusMessage(`Login session opened for ${profile.name}. Sign in in the Chrome window, then close it here.`);
-  };
-
-  const closeLoginSession = async () => {
-    await scraperAPI.closeLoginSession();
-    setStatusMessage("Login session window closed. The profile remains saved for future scrapes.");
-  };
-
-  const deleteSession = async (profileId: string) => {
-    await scraperAPI.deleteSession(profileId);
-    if (config.sessionProfileId === profileId) {
-      setConfig((current) => ({ ...current, sessionProfileId: "" }));
-    }
-  };
-
-  const saveSchedule = async () => {
-    const normalizedConfig = normalizeScrapeConfig(config);
-    const saved = await scraperAPI.saveSchedule({
-      ...scheduleDraft,
-      runConfig: {
-        ...normalizedConfig,
-        sessionProfileId: normalizedConfig.sessionProfileId || undefined
-      }
-    });
-    const normalized = withScheduleDefaults(saved);
-    setScheduleDraft((current) => ({
-      ...current,
-      id: normalized.id,
-      name: normalized.name,
-      executionMode: normalized.executionMode
-    }));
-    setStatusMessage(`Saved schedule: ${normalized.name} (${formatScheduleExecutionMode(normalized.executionMode)})`);
-  };
-
-  const resetScheduleEditor = () => {
-    setScheduleDraft(createDefaultScheduleDraft(normalizeScrapeConfig(config)));
-  };
-
-  const editSchedule = (schedule: ScheduledJob) => {
-    const payload = toScheduleSavePayload(schedule);
-    setScheduleDraft(payload);
-    setConfig(normalizeScrapeConfig(payload.runConfig));
-    setStatusMessage(`Loaded schedule into the editor: ${schedule.name}`);
-  };
-
-  const toggleScheduleEnabled = async (schedule: ScheduledJob) => {
-    const payload = toScheduleSavePayload(schedule);
-    const saved = await scraperAPI.saveSchedule({
-      ...payload,
-      enabled: !schedule.enabled
-    });
-    const normalized = withScheduleDefaults(saved);
-    setStatusMessage(
-      `${normalized.name} is now ${normalized.enabled ? "enabled" : "paused"} (${formatScheduleExecutionMode(normalized.executionMode)}).`
-    );
-  };
-
-  const runScheduleNow = async (schedule: ScheduledJob) => {
-    setStatusMessage(`Starting saved schedule: ${schedule.name}...`);
-    const result = await scraperAPI.runScheduleNow(schedule.id);
+  const resumeRun = async (run: StoredRun) => {
+    setStatusMessage(`Resuming ${run.siteLabel} from its saved checkpoint...`);
+    const result = await scraperAPI.resumeJob(run.id);
     if (!result.ok) {
-      setStatusMessage(result.error ?? `Unable to start schedule: ${schedule.name}`);
-      return;
+      setStatusMessage(result.error ?? "Unable to resume this run.");
     }
-    setStatusMessage(`Saved schedule started: ${schedule.name}`);
   };
 
-  const deleteSchedule = async (schedule: ScheduledJob) => {
-    const deleted = await scraperAPI.deleteSchedule(schedule.id);
-    if (!deleted) {
-      setStatusMessage(`Unable to delete schedule: ${schedule.name}`);
-      return;
+  const retryFailedRun = async (run: StoredRun) => {
+    setRetryRunId(run.id);
+    setStatusMessage(`Starting a targeted retry for failed targets from ${run.siteLabel}...`);
+    try {
+      const result = await scraperAPI.retryFailedRun(run.id);
+      setStatusMessage(
+        result.ok
+          ? `Targeted retry started for ${run.siteLabel}. Only its recorded failed pages and assets will be revisited.`
+          : result.error ?? "Unable to start a targeted retry for this run."
+      );
+    } finally {
+      setRetryRunId(null);
     }
-    if (scheduleDraft.id === schedule.id) {
-      setScheduleDraft(createDefaultScheduleDraft(config));
-    }
-    setStatusMessage(`Deleted schedule: ${schedule.name}`);
   };
+
+
 
   const openRunOutput = async (run: StoredRun) => {
-    const opened = await scraperAPI.openPath(run.rootOutputDir);
+    const opened = await scraperAPI.revealRunArtifact(run.id, RUN_ARTIFACT_IDS.runRoot);
     setStatusMessage(opened ? `Opened output folder for ${run.siteLabel}.` : `Unable to open output folder for ${run.siteLabel}.`);
   };
 
   const openRunManifest = async (run: StoredRun) => {
-    const opened = await scraperAPI.openPath(manifestPathForRun(run));
+    const opened = await scraperAPI.openRunArtifact(run.id, RUN_ARTIFACT_IDS.manifest);
     setStatusMessage(opened ? `Opened run manifest for ${run.siteLabel}.` : `Unable to open run manifest for ${run.siteLabel}.`);
   };
 
-  const exportSelectedRunReport = async (run: StoredRun) => {
-    setReportExportRunId(run.id);
-    setStatusMessage(`Exporting report bundle for ${run.siteLabel}...`);
-    const result = await scraperAPI.exportRunReport(run.rootOutputDir);
-    setReportExportRunId(null);
-    if (!result.ok) {
-      setStatusMessage(result.error ?? `Unable to export report bundle for ${run.siteLabel}.`);
+  const openRunArtifact = async (run: StoredRun, artifactId: string, successMessage: string, failureMessage: string) => {
+    const opened = await scraperAPI.openRunArtifact(run.id, artifactId);
+    if (opened) {
+      setStatusMessage(successMessage);
       return;
     }
-
-    const preferredPath = result.htmlPath ?? result.markdownPath;
-    if (!preferredPath) {
-      setStatusMessage(`Report bundle exported for ${run.siteLabel}.`);
-      return;
-    }
-
-    const refreshedBundle = await scraperAPI.getRunReportBundle(run.rootOutputDir);
-    setSelectedRunReportBundle(refreshedBundle);
-
-    const opened = await scraperAPI.openPath(preferredPath);
-    setStatusMessage(
-      opened
-        ? `Exported report bundle for ${run.siteLabel} and opened ${preferredPath.endsWith(".html") ? "the overview HTML" : "the file"}.`
-        : `Exported report bundle for ${run.siteLabel}.`
-    );
+    const revealed = await scraperAPI.revealRunArtifact(run.id, artifactId);
+    setStatusMessage(revealed ? `${failureMessage} Revealed the containing folder instead.` : failureMessage);
   };
 
-  const saveTimelinePreset = () => {
-    if (!selectedTimelineSiteKey || !selectedRun) {
-      return;
-    }
-
-    const trimmedName = timelinePresetName.trim();
-    if (!trimmedName) {
-      setStatusMessage("Give this saved view a short name first.");
-      return;
-    }
-
-    const preset: TimelinePreset = {
-      id: `preset-${Date.now()}`,
-      name: trimmedName,
-      filter: timelineFilter,
-      sort: timelineSort,
-      createdAt: new Date().toISOString()
-    };
-    const nextPresets = [preset, ...timelinePresets].slice(0, 8);
-    persistTimelinePresets(selectedTimelineSiteKey, nextPresets);
-    setTimelinePresets(nextPresets);
-    setActiveTimelinePresetId(preset.id);
-    setTimelinePresetName("");
-    setStatusMessage(`Saved timeline view for ${selectedRun.siteLabel}: ${preset.name}.`);
-  };
-
-  const applyTimelinePreset = (preset: TimelinePreset) => {
-    setTimelineFilter(preset.filter);
-    setTimelineSort(preset.sort);
-    setActiveTimelinePresetId(preset.id);
-    if (selectedRun) {
-      setStatusMessage(`Applied saved timeline view for ${selectedRun.siteLabel}: ${preset.name}.`);
-    }
-  };
-
-  const deleteTimelinePreset = (presetId: string) => {
-    if (!selectedTimelineSiteKey || !selectedRun) {
-      return;
-    }
-
-    const nextPresets = timelinePresets.filter((preset) => preset.id !== presetId);
-    persistTimelinePresets(selectedTimelineSiteKey, nextPresets);
-    setTimelinePresets(nextPresets);
-    if (activeTimelinePresetId === presetId) {
-      setActiveTimelinePresetId(null);
-    }
-    setStatusMessage(`Removed a saved timeline view for ${selectedRun.siteLabel}.`);
-  };
-
-  const openArtifactPath = async (targetPath: string | undefined, successMessage: string, failureMessage: string) => {
-    if (!targetPath) {
-      setStatusMessage(failureMessage);
-      return;
-    }
-    const opened = await scraperAPI.openPath(targetPath);
-    setStatusMessage(opened ? successMessage : failureMessage);
-  };
-
-  const toggleWeekday = (value: number) => {
-    setScheduleDraft((current) => {
-      const currentDays = current.weekdays ?? [];
-      return {
-        ...current,
-        weekdays: currentDays.includes(value)
-          ? currentDays.filter((day) => day !== value)
-          : [...currentDays, value].sort((a, b) => a - b)
-      };
-    });
+  const openReleaseNotes = async () => {
+    const opened = await scraperAPI.openReleaseNotes();
+    setStatusMessage(opened ? "Opened release notes." : "Unable to open release notes.");
   };
 
   return (
@@ -1470,7 +883,14 @@ function AppShell() {
                   max={500}
                   value={config.maxPages}
                   onChange={(event) =>
-                    setConfig((current) => ({ ...current, maxPages: Number(event.target.value) || 1 }))
+                    setConfig((current) => {
+                      const maxPages = Number(event.target.value) || 1;
+                      return {
+                        ...current,
+                        maxPages,
+                        tcdbFamilyHardPageLimit: Math.max(maxPages, current.tcdbFamilyHardPageLimit)
+                      };
+                    })
                   }
                 />
               </label>
@@ -1489,11 +909,55 @@ function AppShell() {
               </label>
             </div>
 
+            {config.scrapeMode === "tcdb-data-lake" ? (
+              <div className="tcdb-family-settings">
+                <button
+                  type="button"
+                  className={config.finishTcdbFamily ? "rule-pill active" : "rule-pill"}
+                  onClick={() => setConfig((current) => ({ ...current, finishTcdbFamily: !current.finishTcdbFamily }))}
+                >
+                  Finish discovered TCDB family
+                </button>
+                <label>
+                  <span>TCDB family hard cap</span>
+                  <input
+                    type="number"
+                    min={config.maxPages}
+                    max={10000}
+                    disabled={!config.finishTcdbFamily}
+                    value={config.tcdbFamilyHardPageLimit}
+                    onChange={(event) =>
+                      setConfig((current) => ({
+                        ...current,
+                        tcdbFamilyHardPageLimit: Math.max(current.maxPages, Number(event.target.value) || current.maxPages)
+                      }))
+                    }
+                  />
+                </label>
+                <p>
+                  Normal page limit: <strong>{tcdbFamilyExpansion.normalPageLimit}</strong>. Effective maximum for this run: {" "}
+                  <strong>{tcdbFamilyExpansion.effectivePageLimit}</strong>
+                  {config.finishTcdbFamily
+                    ? " pages. The crawler may use the extra pages only for discovered TCDB family members."
+                    : " pages. Family completion is off."}
+                </p>
+              </div>
+            ) : null}
+
             <label>
               <span>Saved login session</span>
               <select
                 value={config.sessionProfileId || ""}
-                onChange={(event) => setConfig((current) => ({ ...current, sessionProfileId: event.target.value }))}
+                onChange={(event) =>
+                  setConfig((current) => ({
+                    ...current,
+                    sessionProfileId: event.target.value,
+                    cloudEnrichment:
+                      event.target.value && event.target.value !== current.sessionProfileId
+                        ? { ...current.cloudEnrichment, allowCloudEnrichment: false }
+                        : current.cloudEnrichment
+                  }))
+                }
               >
                 <option value="">None</option>
                 {sessions.map((session) => (
@@ -1548,26 +1012,10 @@ function AppShell() {
               </button>
             </div>
 
-            <label>
-              <span>Browser display</span>
-              <select
-                value={config.browserDisplayMode}
-                onChange={(event) =>
-                  setConfig((current) => ({
-                    ...current,
-                    browserDisplayMode: event.target.value as ScrapeJobConfig["browserDisplayMode"]
-                  }))
-                }
-              >
-                {browserDisplayOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-
             <div className="action-row">
+              <button type="button" className="secondary-button" onClick={() => void runPreflight()} disabled={isRunning || isPreflightRunning}>
+                {isPreflightRunning ? "Checking…" : "Run preflight"}
+              </button>
               <button type="button" className="primary-button" onClick={startRun} disabled={isRunning}>
                 Start scrape
               </button>
@@ -1575,7 +1023,36 @@ function AppShell() {
                 Stop
               </button>
             </div>
+
+            <div className="preflight-panel" aria-live="polite">
+              <div className="subsection-heading">
+                <strong>Preflight and dry run</strong>
+                <span>Checks the target, policy, tools, session, folder, and limits without opening Chrome.</span>
+              </div>
+              {preflightReport ? (
+                <>
+                  <p className={preflightReport.canStart ? "preflight-summary preflight-summary-ready" : "preflight-summary preflight-summary-blocked"}>
+                    {preflightReport.canStart ? "Ready to start" : "Fix blocking issues before starting"} · checked {formatTimestamp(preflightReport.checkedAt)}
+                  </p>
+                  <div className="preflight-list">
+                    {preflightReport.checks.map((check) => (
+                      <div key={check.id} className={`preflight-item preflight-item-${check.status}`}>
+                        <strong>{check.status === "pass" ? "Ready" : check.status === "warning" ? "Review" : "Blocked"}</strong>
+                        <div>
+                          <span>{check.label}</span>
+                          <p>{check.summary}</p>
+                          {check.detail ? <small>{check.detail}</small> : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="section-note">Run this check whenever you change the target, output folder, saved session, or enrichment settings.</p>
+              )}
+            </div>
           </div>
+
         </section>
 
         <section className="section-block section-block-secondary">
@@ -1598,6 +1075,25 @@ function AppShell() {
               </label>
             </div>
 
+            <div className="inline-grid">
+              <label>
+                <span>Health-check URL</span>
+                <input value={healthCheckUrl} onChange={(event) => setHealthCheckUrl(event.target.value)} placeholder="https://site.example/account" />
+                <small className="field-hint">The signed-in page checked before an automated run.</small>
+              </label>
+              <label>
+                <span>Expected signed-in URL</span>
+                <input value={expectedHealthUrl} onChange={(event) => setExpectedHealthUrl(event.target.value)} placeholder="https://site.example/account" />
+                <small className="field-hint">Optional; matching ignores query values.</small>
+              </label>
+            </div>
+
+            <label>
+              <span>Expected signed-in page selector</span>
+              <input value={expectedHealthSelector} onChange={(event) => setExpectedHealthSelector(event.target.value)} placeholder="#account-menu or [data-user-id]" />
+              <small className="field-hint">Set an expected URL, a selector, or both. Without either, the session remains unknown.</small>
+            </label>
+
             <div className="action-row">
               <button type="button" className="primary-button" onClick={openLoginSession}>
                 Open login window
@@ -1617,9 +1113,23 @@ function AppShell() {
                   <div>
                     <strong>{session.name}</strong>
                     <p>{session.loginUrl || "No login URL saved"}</p>
+                    <p className={`session-health session-health-${session.health?.status ?? "unknown"}`}>
+                      {session.health?.status === "healthy"
+                        ? `Healthy${session.health.checkedAt ? ` · checked ${formatTimestamp(session.health.checkedAt)}` : ""}`
+                        : session.health?.status === "expired"
+                          ? "Expired or signed out"
+                          : "Health not confirmed"}
+                    </p>
+                    {session.health?.message ? <small className="field-hint">{session.health.message}</small> : null}
                   </div>
                   <div className="run-meta">
                     <span>{session.lastUsedAt ? `used ${formatTimestamp(session.lastUsedAt)}` : "not used yet"}</span>
+                    <button type="button" className="mini-button" onClick={() => editSessionHealth(session)} disabled={sessionWindow.active}>
+                      Edit
+                    </button>
+                    <button type="button" className="mini-button" onClick={() => void checkSessionHealth(session.id)} disabled={sessionWindow.active || checkingSessionId === session.id}>
+                      {checkingSessionId === session.id ? "Checking…" : "Check health"}
+                    </button>
                     <button type="button" className="mini-button" onClick={() => deleteSession(session.id)}>
                       Delete
                     </button>
@@ -1672,7 +1182,21 @@ function AppShell() {
                   placeholder=".results-grid"
                 />
               </label>
+
+              <label>
+                <span>Explicit load-more selector</span>
+                <input
+                  type="text"
+                  value={config.loadMoreSelector}
+                  onChange={(event) => setConfig((current) => ({ ...current, loadMoreSelector: event.target.value }))}
+                  placeholder="button[data-action='load-more']"
+                />
+              </label>
             </div>
+
+            <p className="dynamic-action-warning">
+              Dynamic clicking is off unless you enter this selector. Use it only for a harmless load-more control: the scraper never clicks form controls, submit inputs, or actions that could affect accounts, agreements, payments, or saved data.
+            </p>
 
             <div className="inline-grid">
               <label>
@@ -1689,7 +1213,7 @@ function AppShell() {
               </label>
 
               <label>
-                <span>Load-more clicks</span>
+                <span>Maximum explicit clicks</span>
                 <input
                   type="number"
                   min={0}
@@ -1748,6 +1272,78 @@ function AppShell() {
                 </select>
               </label>
             </div>
+          </div>
+
+          <div className="form-cluster">
+            <div className="subsection-heading">
+              <strong>URL rules</strong>
+              <span>Optional page-only selection rules. Put one value on each line.</span>
+            </div>
+
+            <p className="section-note">
+              Exclusions always win. If any include rule is entered, a discovered page must match at least one include rule.
+              Query rules change page URLs before they are queued; asset download URLs are left unchanged.
+            </p>
+
+            <div className="inline-grid">
+              <label>
+                <span>Include path prefixes</span>
+                <textarea
+                  value={(config.urlRules?.includePathPrefixes ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("includePathPrefixes", event.target.value)}
+                  placeholder={'/articles\n/products'}
+                />
+              </label>
+
+              <label>
+                <span>Exclude path prefixes</span>
+                <textarea
+                  value={(config.urlRules?.excludePathPrefixes ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("excludePathPrefixes", event.target.value)}
+                  placeholder={'/account\n/search'}
+                />
+              </label>
+
+              <label>
+                <span>Include regular expressions</span>
+                <textarea
+                  value={(config.urlRules?.includeRegex ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("includeRegex", event.target.value)}
+                  placeholder={'/articles/\\d+\\b'}
+                />
+              </label>
+
+              <label>
+                <span>Exclude regular expressions</span>
+                <textarea
+                  value={(config.urlRules?.excludeRegex ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("excludeRegex", event.target.value)}
+                  placeholder={'[?&]preview=true(?:&|$)'}
+                />
+              </label>
+
+              <label>
+                <span>Keep only query parameters</span>
+                <textarea
+                  value={(config.urlRules?.retainQueryParameters ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("retainQueryParameters", event.target.value)}
+                  placeholder={'page\ncategory'}
+                />
+              </label>
+
+              <label>
+                <span>Remove query parameters</span>
+                <textarea
+                  value={(config.urlRules?.removeQueryParameters ?? []).join("\n")}
+                  onChange={(event) => updateUrlRules("removeQueryParameters", event.target.value)}
+                  placeholder={'ref\nsession_*'}
+                />
+              </label>
+            </div>
+
+            <p className={urlRuleValidationError ? "dynamic-action-warning" : "field-hint"}>
+              {urlRuleValidationError ?? "Path prefixes must start with /. Query names support exact matches or a terminal * wildcard."}
+            </p>
           </div>
         </section>
 
@@ -1811,6 +1407,65 @@ function AppShell() {
               </button>
             ))}
           </div>
+
+          <div className="form-cluster">
+            <div className="subsection-heading">
+              <strong>Cloud privacy</strong>
+              <span>Cloud calls are off until you explicitly approve the selected content for OpenAI.</span>
+            </div>
+
+            <button
+              type="button"
+              className={config.cloudEnrichment.allowCloudEnrichment ? "rule-pill active" : "rule-pill"}
+              onClick={toggleCloudEnrichmentConsent}
+              disabled={config.apiProvider !== "openai"}
+            >
+              {config.cloudEnrichment.allowCloudEnrichment ? "Cloud enrichment approved" : "Approve cloud enrichment"}
+            </button>
+
+            <p className="section-note">
+              {config.sessionProfileId
+                ? "A saved login session is selected, so cloud enrichment stays off until you approve it again."
+                : "Approval sends only the selected enrichment inputs to OpenAI; browser session cookies are never sent."}
+            </p>
+
+            <label>
+              <span>Allowed source origins (comma-separated)</span>
+              <input
+                type="text"
+                value={config.cloudEnrichment.allowedOrigins.join(", ")}
+                onChange={(event) => updateCloudOrigins(event.target.value)}
+                placeholder="https://portal.example.com"
+              />
+            </label>
+
+            <p className="section-note">
+              With one or more origins listed, only content from those exact origins can be sent to OpenAI. Approval starts with this job&apos;s start origin; clear the field only when you intentionally allow every source origin.
+            </p>
+
+            <div className="rules-grid">
+              <button
+                type="button"
+                className={config.cloudEnrichment.redactAllQueryParameters ? "rule-pill active" : "rule-pill"}
+                onClick={() => updateCloudEnrichment({ redactAllQueryParameters: !config.cloudEnrichment.redactAllQueryParameters })}
+              >
+                {config.cloudEnrichment.redactAllQueryParameters ? "Redact all URL query values" : "Redact sensitive URL query values"}
+              </button>
+            </div>
+
+            <div className="toggle-grid">
+              {CLOUD_REDACTION_PATTERN_OPTIONS.map((pattern) => (
+                <button
+                  key={pattern.value}
+                  type="button"
+                  className={config.cloudEnrichment.redactionPatterns.includes(pattern.value) ? "toggle-chip active" : "toggle-chip"}
+                  onClick={() => toggleCloudRedactionPattern(pattern.value)}
+                >
+                  Redact {pattern.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </section>
 
         <section className="section-block">
@@ -1819,13 +1474,17 @@ function AppShell() {
             <span>
               {config.apiProvider !== "openai"
                 ? "Standby"
+                : openAiPricing.status === "unavailable"
+                  ? "Pricing unavailable"
+                  : openAiPricing.status === "stale"
+                    ? "Pricing stale"
                 : config.openAiBudget.enabled
                   ? "Budgeted"
-                  : "Unlimited"}
+                  : "Safety-capped"}
             </span>
           </div>
 
-          <p className="section-note">Shape how much OpenAI work happens during a run, or switch the cap off when coverage matters more than cost.</p>
+          <p className="section-note">Set an optional OpenAI spending cap. Turning it off removes only that financial cap; file, call, and runtime safety limits still apply.</p>
 
           <div className="action-row budget-toolbar">
             <button
@@ -1847,7 +1506,7 @@ function AppShell() {
               {config.apiProvider !== "openai"
                 ? "OpenAI provider not selected"
                 : openAiEstimate.cappedCallTotal == null
-                  ? "No cap on media call volume"
+                  ? "Financial cap disabled; safety limits remain active"
                   : `Approx capped OpenAI calls: ${openAiEstimate.cappedCallTotal}`}
             </span>
           </div>
@@ -1858,15 +1517,21 @@ function AppShell() {
               <strong>
                 {config.apiProvider !== "openai"
                   ? "--"
+                  : openAiPricing.status === "unavailable"
+                    ? "Unavailable"
                   : openAiEstimate.openEndedFeatures.length > 0
-                    ? `${formatUsdRange(openAiEstimate.baselineSpend)} + uncapped media`
-                    : formatUsdRange(openAiEstimate.totalSpend)}
+                    ? `${openAiPricing.status === "stale" ? "May be stale: " : ""}${formatUsdRange(openAiEstimate.baselineSpend)} + safety-capped media`
+                    : `${openAiPricing.status === "stale" ? "May be stale: " : ""}${formatUsdRange(openAiEstimate.totalSpend)}`}
               </strong>
               <p>
                 {config.apiProvider !== "openai"
                   ? "Enable OpenAI to estimate API spend."
+                  : openAiPricing.status === "unavailable"
+                    ? `Pricing verification is ${pricingAgeLabel}; estimates are hidden until the table is reviewed.`
+                    : openAiPricing.status === "stale"
+                      ? `Pricing verification is ${pricingAgeLabel}; displayed estimates may be stale.`
                   : openAiEstimate.openEndedFeatures.length > 0
-                    ? `Summary cost is bounded, but ${openAiEstimate.openEndedFeatures.join(", ")} can keep climbing during the run.`
+                    ? `${openAiEstimate.openEndedFeatures.join(", ")} have no financial cap, but fixed safety ceilings still apply.`
                     : "Rough cap based on your current limits and selected enrichments."}
               </p>
             </div>
@@ -1874,7 +1539,13 @@ function AppShell() {
             <div className="budget-summary-card">
               <span>Model mix</span>
               <strong>{OPENAI_IMAGE_MODEL}, {OPENAI_TEXT_MODEL}, {OPENAI_TRANSCRIBE_MODEL}</strong>
-              <p>Pricing verified {OPENAI_PRICING_VERIFIED_ON}.</p>
+              <p>
+                {openAiPricing.status === "current"
+                  ? `Pricing verified ${openAiPricing.verifiedOn} (${pricingAgeLabel}).`
+                  : openAiPricing.status === "stale"
+                    ? `Pricing verified ${openAiPricing.verifiedOn} (${pricingAgeLabel}); refresh before relying on estimates.`
+                    : `Pricing verified ${openAiPricing.verifiedOn}; estimate unavailable until the table is refreshed.`}
+              </p>
             </div>
           </div>
 
@@ -1902,9 +1573,9 @@ function AppShell() {
                     ? "off"
                     : openAiEstimate.budgetEnabled
                       ? `${openAiEstimate.ocrCap} cap`
-                      : "media-driven"}
+                      : "safety-capped"}
               </strong>
-              <p>{openAiEstimate.active && openAiEstimate.usesImageOcr ? formatUsdRange(openAiEstimate.ocrSpend) : "--"}</p>
+              <p>{openAiPricing.status === "unavailable" ? "unavailable" : openAiEstimate.active && openAiEstimate.usesImageOcr ? formatUsdRange(openAiEstimate.ocrSpend) : "--"}</p>
             </div>
             <div>
               <span>Image tags</span>
@@ -1915,9 +1586,9 @@ function AppShell() {
                     ? "off"
                     : openAiEstimate.budgetEnabled
                       ? `${openAiEstimate.tagCap} cap`
-                      : "media-driven"}
+                      : "safety-capped"}
               </strong>
-              <p>{openAiEstimate.active && openAiEstimate.usesImageTags ? formatUsdRange(openAiEstimate.tagSpend) : "--"}</p>
+              <p>{openAiPricing.status === "unavailable" ? "unavailable" : openAiEstimate.active && openAiEstimate.usesImageTags ? formatUsdRange(openAiEstimate.tagSpend) : "--"}</p>
             </div>
             <div>
               <span>Page summaries</span>
@@ -1928,9 +1599,9 @@ function AppShell() {
                     ? "off"
                     : openAiEstimate.budgetEnabled
                       ? `${openAiEstimate.summaryCap} cap`
-                      : `~${config.maxPages} pages`}
+                      : "safety-capped"}
               </strong>
-              <p>{openAiEstimate.active && openAiEstimate.usesSummaries ? formatUsdRange(openAiEstimate.summarySpend) : "--"}</p>
+              <p>{openAiPricing.status === "unavailable" ? "unavailable" : openAiEstimate.active && openAiEstimate.usesSummaries ? formatUsdRange(openAiEstimate.summarySpend) : "--"}</p>
             </div>
             <div>
               <span>Transcription</span>
@@ -1941,15 +1612,19 @@ function AppShell() {
                     ? "off"
                     : openAiEstimate.budgetEnabled
                       ? `${openAiEstimate.transcriptionCap} cap`
-                      : "media-driven"}
+                      : "safety-capped"}
               </strong>
-              <p>{openAiEstimate.active && openAiEstimate.usesTranscription ? formatUsdRange(openAiEstimate.transcriptionSpend) : "--"}</p>
+              <p>{openAiPricing.status === "unavailable" ? "unavailable" : openAiEstimate.active && openAiEstimate.usesTranscription ? formatUsdRange(openAiEstimate.transcriptionSpend) : "--"}</p>
             </div>
           </div>
 
           <p className="budget-note">
             {config.apiProvider !== "openai"
               ? "Switch the enrichment provider to OpenAI to use presets and spending guardrails."
+              : openAiPricing.status === "unavailable"
+                ? "The saved pricing table is too old to show a spend estimate. Refresh the table before making a budget decision."
+              : openAiPricing.status === "stale"
+                ? "The saved pricing table may be stale. The shown values are only advisory until the table is refreshed."
               : openAiEstimate.usesSummaries
                 ? `Summary input estimate: ${openAiEstimate.roughSummaryTokensLow.toLocaleString()}-${openAiEstimate.roughSummaryTokensHigh.toLocaleString()} tokens across up to ${openAiEstimate.summaryWorkUnits.toLocaleString()} summaries.`
                 : "Summary token preview appears when page summarization is enabled. Vision calls use image-token assumptions, and transcription cost is inferred from file-size caps using a typical compressed-audio range."}
@@ -2061,12 +1736,100 @@ function AppShell() {
 
         <section className="section-block recent-runs">
           <div className="section-heading">
-            <h2>Recent runs</h2>
-            <span>{recentRuns.length}</span>
+            <h2>Run history</h2>
+            <span>{runHistoryTotal}</span>
+          </div>
+
+          <div className="history-toolbar">
+            <div className="history-pagination" aria-label="Run history pages">
+              <span>
+                Page {runHistoryPage} of {runHistoryPageCount}
+              </span>
+              <button
+                type="button"
+                className="mini-button"
+                disabled={isRunHistoryLoading || runHistoryPage <= 1}
+                onClick={() => void loadRunHistory(runHistoryPage - 1)}
+              >
+                Newer
+              </button>
+              <button
+                type="button"
+                className="mini-button"
+                disabled={isRunHistoryLoading || runHistoryPage >= runHistoryPageCount}
+                onClick={() => void loadRunHistory(runHistoryPage + 1)}
+              >
+                Older
+              </button>
+            </div>
+
+            <details className="history-retention-panel">
+              <summary>Retention and cleanup</summary>
+              <p>Leave a limit blank to keep it disabled. Cleanup never removes an output folder that another saved run still uses.</p>
+              <div className="history-retention-grid">
+                <label>
+                  <span>Keep newest runs</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100000}
+                    placeholder="No count limit"
+                    value={runHistoryRetention.maxRunCount ?? ""}
+                    onChange={(event) => setRunHistoryRetention((current) => ({
+                      ...current,
+                      maxRunCount: Number(event.target.value) || undefined
+                    }))}
+                  />
+                </label>
+                <label>
+                  <span>Delete older than days</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={36500}
+                    placeholder="No age limit"
+                    value={runHistoryRetention.maxAgeDays ?? ""}
+                    onChange={(event) => setRunHistoryRetention((current) => ({
+                      ...current,
+                      maxAgeDays: Number(event.target.value) || undefined
+                    }))}
+                  />
+                </label>
+                <label>
+                  <span>When cleaning</span>
+                  <select
+                    value={runHistoryRetention.deleteMode}
+                    onChange={(event) => setRunHistoryRetention((current) => ({
+                      ...current,
+                      deleteMode: event.target.value as RunHistoryDeleteMode
+                    }))}
+                  >
+                    <option value="history-only">Delete history only</option>
+                    <option value="history-and-output">Delete history and safe output folders</option>
+                  </select>
+                </label>
+              </div>
+              <label className="toggle-chip history-vacuum-toggle">
+                <input
+                  type="checkbox"
+                  checked={runHistoryRetention.vacuumAfterCleanup}
+                  onChange={(event) => setRunHistoryRetention((current) => ({ ...current, vacuumAfterCleanup: event.target.checked }))}
+                />
+                Compact the local history database after cleanup
+              </label>
+              <div className="action-row">
+                <button type="button" className="secondary-button" disabled={isRunHistoryCleanupRunning} onClick={() => void saveRunHistoryRetention()}>
+                  Save settings
+                </button>
+                <button type="button" className="mini-button" disabled={isRunHistoryCleanupRunning} onClick={() => void applyRunHistoryRetention()}>
+                  {isRunHistoryCleanupRunning ? "Cleaning..." : "Apply cleanup now"}
+                </button>
+              </div>
+            </details>
           </div>
 
           {recentRuns.length === 0 ? (
-            <p className="empty-copy">Runs started here show up after the first page lands.</p>
+            <p className="empty-copy">{isRunHistoryLoading ? "Loading saved run history..." : "Runs started here show up after the first page lands."}</p>
           ) : (
             <div className="run-list">
               {recentRuns.map((run) => (
@@ -2105,6 +1868,22 @@ function AppShell() {
                         onClick={() => void exportSelectedRunReport(run)}
                       >
                         {reportExportRunId === run.id ? "Exporting..." : "Report"}
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-button"
+                        disabled={isRunHistoryCleanupRunning}
+                        onClick={() => void deleteRunHistory(run, "history-only")}
+                      >
+                        Remove history
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-button"
+                        disabled={isRunHistoryCleanupRunning}
+                        onClick={() => void deleteRunHistory(run, "history-and-output")}
+                      >
+                        Remove history + files
                       </button>
                     </div>
                   </div>
@@ -2160,6 +1939,12 @@ function AppShell() {
               <strong>{currentCounts.video}</strong>
             </div>
           </div>
+          {liveUrlRuleSkips.length > 0 ? (
+            <div className="url-rule-progress">
+              <span>URLs skipped by rule</span>
+              <p>{liveUrlRuleSkips.map((entry) => `${entry.rule}: ${entry.count}`).join(" • ")}</p>
+            </div>
+          ) : null}
           {liveTcdb ? (
             <div className="tcdb-live-panel">
               <div className="tcdb-live-header">
@@ -2233,11 +2018,14 @@ function AppShell() {
           reportExportRunId={reportExportRunId}
           openRunOutput={openRunOutput}
           openRunManifest={openRunManifest}
+          resumeRun={resumeRun}
+          retryFailedRun={retryFailedRun}
+          retryRunId={retryRunId}
           exportSelectedRunReport={exportSelectedRunReport}
           isRunReportBundleLoading={isRunReportBundleLoading}
           selectedRunReportBundle={selectedRunReportBundle}
           availableReportFiles={availableReportFiles}
-          openArtifactPath={openArtifactPath}
+          openRunArtifact={openRunArtifact}
           siteTimelineSummary={siteTimelineSummary}
           timelineFilter={timelineFilter}
           setTimelineFilter={setTimelineFilter}
@@ -2286,7 +2074,11 @@ function AppShell() {
             isArtifactPreviewLoading={isArtifactPreviewLoading}
             artifactPreview={artifactPreview}
             isRunManifestLoading={isRunManifestLoading}
-            openArtifactPath={openArtifactPath}
+            openRunArtifact={(artifactId, successMessage, failureMessage) =>
+              selectedRun
+                ? openRunArtifact(selectedRun, artifactId, successMessage, failureMessage)
+                : Promise.resolve(setStatusMessage(failureMessage))
+            }
           />
         ) : null}
       </main>
@@ -2299,25 +2091,22 @@ function AppShell() {
         saveSchedule={saveSchedule}
         resetScheduleEditor={resetScheduleEditor}
         scheduleRunLookup={scheduleRunLookup}
+        scheduleHealthLookup={scheduleHealthLookup}
+        refreshScheduleHealth={refreshScheduleHealth}
+        isScheduleHealthLoading={isScheduleHealthLoading}
         editSchedule={editSchedule}
         runScheduleNow={runScheduleNow}
         toggleScheduleEnabled={toggleScheduleEnabled}
         deleteSchedule={deleteSchedule}
-        embeddedPreviewStatusLabel={embeddedPreviewStatusLabel}
-        embeddedPreviewState={embeddedPreviewState}
-        embeddedPreviewError={embeddedPreviewError}
-        embeddedPreviewTarget={embeddedPreviewTarget}
+        latestCaptureStatusLabel={latestCaptureStatusLabel}
+        currentPageTarget={currentPageTarget}
         hasDesktopAPI={hasDesktopAPI}
-        reloadEmbeddedPreview={reloadEmbeddedPreview}
-        openEmbeddedPreviewExternally={openEmbeddedPreviewExternally}
-        latestScreenshot={latestScreenshot}
-        embeddedPreviewRef={embeddedPreviewRef}
-        browserDisplayMode={config.browserDisplayMode}
+        openCurrentPageExternally={openCurrentPageExternally}
+        latestScreenshotUrl={latestScreenshotUrl}
         logs={logs}
         releaseNotesContent={releaseNotesContent}
         releaseNotesPreview={releaseNotesPreview}
-        releaseNotesPath={releaseNotesPath}
-        openArtifactPath={openArtifactPath}
+        openReleaseNotes={openReleaseNotes}
       />
     </div>
   );

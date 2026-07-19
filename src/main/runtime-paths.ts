@@ -9,7 +9,11 @@ function firstExistingPath(paths: string[]): string | undefined {
   return paths.find((candidate) => existsSync(candidate));
 }
 
-export function getEnvCandidatePaths(appPath: string, userDataPath: string): string[] {
+export function getEnvCandidatePaths(appPath: string, userDataPath: string, isPackaged: boolean): string[] {
+  if (isPackaged) {
+    return [join(userDataPath, ".env.local"), join(userDataPath, ".env")];
+  }
+
   const executableDirectory = dirname(process.execPath);
   return uniquePaths([
     join(userDataPath, ".env.local"),

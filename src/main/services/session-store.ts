@@ -1,4 +1,3 @@
-import { rm } from "node:fs/promises";
 import type { SessionProfile } from "../../shared/types";
 import { AppDatabase } from "./app-database";
 
@@ -17,14 +16,7 @@ export class SessionStore {
     return this.database.saveProfile(profile);
   }
 
-  async deleteProfile(profileId: string, removeDir?: string): Promise<boolean> {
-    const deleted = await this.database.deleteProfile(profileId);
-    if (!deleted) {
-      return false;
-    }
-    if (removeDir) {
-      await rm(removeDir, { recursive: true, force: true });
-    }
-    return true;
+  async deleteProfile(profileId: string): Promise<boolean> {
+    return this.database.deleteProfile(profileId);
   }
 }

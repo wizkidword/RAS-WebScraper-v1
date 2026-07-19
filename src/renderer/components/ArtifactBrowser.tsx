@@ -1,5 +1,6 @@
 import type { Dispatch, SetStateAction } from "react";
 import type { ScrapedAssetRecord, ScrapedPageRecord, StoredRun } from "../../shared/types";
+import { assetArtifactId, createRunArtifactUrl, pageArtifactId } from "../../shared/run-artifacts";
 import {
   assetArtifactFilterOptions,
   assetDisplayModeOptions,
@@ -7,8 +8,6 @@ import {
   formatFileSize,
   hasAssetExtras,
   pageArtifactFilterOptions,
-  pickAssetVisualPath,
-  toFileUrl,
   type ArtifactPreview,
   type ArtifactSelection,
   type AssetArtifactFilter,
@@ -40,16 +39,16 @@ interface ArtifactBrowserProps {
   isArtifactPreviewLoading: boolean;
   artifactPreview: ArtifactPreview | null;
   isRunManifestLoading: boolean;
-  openArtifactPath: (targetPath: string | undefined, successMessage: string, failureMessage: string) => Promise<void>;
+  openRunArtifact: (artifactId: string, successMessage: string, failureMessage: string) => Promise<void>;
 }
 
 interface ArtifactActionButtonsProps {
   asset: ScrapedAssetRecord;
   setSelectedArtifact: Dispatch<SetStateAction<ArtifactSelection>>;
-  openArtifactPath: ArtifactBrowserProps["openArtifactPath"];
+  openRunArtifact: ArtifactBrowserProps["openRunArtifact"];
 }
 
-function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }: ArtifactActionButtonsProps) {
+function ArtifactActionButtons({ asset, setSelectedArtifact, openRunArtifact }: ArtifactActionButtonsProps) {
   const enrichment = asset.enrichment;
   const thumbnailPath = enrichment?.thumbnailPaths?.[0];
 
@@ -67,8 +66,8 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
           type="button"
           className="mini-button"
           onClick={() =>
-            void openArtifactPath(
-              asset.filePath,
+            void openRunArtifact(
+              assetArtifactId(asset.id, "file"),
               `Opened saved file for ${asset.url}.`,
               `Unable to open saved file for ${asset.url}.`
             )
@@ -82,8 +81,8 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
           type="button"
           className="mini-button"
           onClick={() =>
-            void openArtifactPath(
-              enrichment.transcriptPath,
+            void openRunArtifact(
+              assetArtifactId(asset.id, "transcript"),
               `Opened transcript for ${asset.url}.`,
               `Unable to open transcript for ${asset.url}.`
             )
@@ -97,8 +96,8 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
           type="button"
           className="mini-button"
           onClick={() =>
-            void openArtifactPath(
-              enrichment.ocrPath,
+            void openRunArtifact(
+              assetArtifactId(asset.id, "ocr"),
               `Opened OCR text for ${asset.url}.`,
               `Unable to open OCR text for ${asset.url}.`
             )
@@ -112,8 +111,8 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
           type="button"
           className="mini-button"
           onClick={() =>
-            void openArtifactPath(
-              enrichment.tagsPath,
+            void openRunArtifact(
+              assetArtifactId(asset.id, "tags"),
               `Opened tags for ${asset.url}.`,
               `Unable to open tags for ${asset.url}.`
             )
@@ -127,8 +126,8 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
           type="button"
           className="mini-button"
           onClick={() =>
-            void openArtifactPath(
-              thumbnailPath,
+            void openRunArtifact(
+              assetArtifactId(asset.id, "thumbnail", 0),
               `Opened thumbnail for ${asset.url}.`,
               `Unable to open thumbnail for ${asset.url}.`
             )
@@ -139,6 +138,13 @@ function ArtifactActionButtons({ asset, setSelectedArtifact, openArtifactPath }:
       ) : null}
     </div>
   );
+}
+
+function getAssetVisualArtifactId(asset: ScrapedAssetRecord) {
+  if (asset.type === "images" && asset.filePath) {
+    return assetArtifactId(asset.id, "file");
+  }
+  return asset.enrichment?.thumbnailPaths?.[0] ? assetArtifactId(asset.id, "thumbnail", 0) : undefined;
 }
 
 export function ArtifactBrowser({
@@ -165,8 +171,13 @@ export function ArtifactBrowser({
   isArtifactPreviewLoading,
   artifactPreview,
   isRunManifestLoading,
-  openArtifactPath
+  openRunArtifact
 }: ArtifactBrowserProps) {
+  const previewUrl =
+    selectedRun && artifactPreview?.visualArtifactId
+      ? createRunArtifactUrl(selectedRun.id, artifactPreview.visualArtifactId)
+      : undefined;
+
   return (
     <section className="artifact-browser-grid">
       <section className="section-block artifact-toolbar-panel">
@@ -279,10 +290,10 @@ export function ArtifactBrowser({
           <p className="empty-copy">Loading artifact preview...</p>
         ) : artifactPreview ? (
           <div className="artifact-preview-layout">
-            {artifactPreview.visualPath ? (
+            {previewUrl ? (
               <img
                 className="artifact-preview-image"
-                src={toFileUrl(artifactPreview.visualPath)}
+                src={previewUrl}
                 alt="Selected artifact preview"
               />
             ) : (
@@ -353,8 +364,8 @@ export function ArtifactBrowser({
                     type="button"
                     className="mini-button"
                     onClick={() =>
-                      void openArtifactPath(
-                        page.textFilePath,
+                      void openRunArtifact(
+                        pageArtifactId(page.id, "text"),
                         `Opened page text for ${page.title}.`,
                         `Unable to open page text for ${page.title}.`
                       )
@@ -366,8 +377,8 @@ export function ArtifactBrowser({
                     type="button"
                     className="mini-button"
                     onClick={() =>
-                      void openArtifactPath(
-                        page.metadataFilePath,
+                      void openRunArtifact(
+                        pageArtifactId(page.id, "metadata"),
                         `Opened metadata for ${page.title}.`,
                         `Unable to open metadata for ${page.title}.`
                       )
@@ -380,8 +391,8 @@ export function ArtifactBrowser({
                       type="button"
                       className="mini-button"
                       onClick={() =>
-                        void openArtifactPath(
-                          page.screenshotPath,
+                        void openRunArtifact(
+                          pageArtifactId(page.id, "screenshot"),
                           `Opened screenshot for ${page.title}.`,
                           `Unable to open screenshot for ${page.title}.`
                         )
@@ -395,8 +406,8 @@ export function ArtifactBrowser({
                       type="button"
                       className="mini-button"
                       onClick={() =>
-                        void openArtifactPath(
-                          page.summaryFilePath,
+                        void openRunArtifact(
+                          pageArtifactId(page.id, "summary"),
                           `Opened summary for ${page.title}.`,
                           `Unable to open summary for ${page.title}.`
                         )
@@ -431,7 +442,8 @@ export function ArtifactBrowser({
         ) : assetDisplayMode === "gallery" ? (
           <div className="artifact-gallery">
             {filteredRunAssets.map((asset) => {
-              const visualPath = pickAssetVisualPath(asset);
+              const visualArtifactId = getAssetVisualArtifactId(asset);
+              const visualUrl = visualArtifactId ? createRunArtifactUrl(selectedRun.id, visualArtifactId) : undefined;
               return (
                 <article
                   key={asset.id}
@@ -441,10 +453,10 @@ export function ArtifactBrowser({
                       : "gallery-item"
                   }
                 >
-                  {visualPath ? (
+                  {visualUrl ? (
                     <img
                       className="gallery-thumb"
-                      src={toFileUrl(visualPath)}
+                      src={visualUrl}
                       alt={`${formatAssetTypeLabel(asset.type)} preview`}
                     />
                   ) : (
@@ -461,7 +473,7 @@ export function ArtifactBrowser({
                     <ArtifactActionButtons
                       asset={asset}
                       setSelectedArtifact={setSelectedArtifact}
-                      openArtifactPath={openArtifactPath}
+                      openRunArtifact={openRunArtifact}
                     />
                   </div>
                 </article>
@@ -487,7 +499,7 @@ export function ArtifactBrowser({
                 <ArtifactActionButtons
                   asset={asset}
                   setSelectedArtifact={setSelectedArtifact}
-                  openArtifactPath={openArtifactPath}
+                  openRunArtifact={openRunArtifact}
                 />
               </article>
             ))}

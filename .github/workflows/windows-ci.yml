@@ -1,0 +1,79 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Windows desktop build
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Verify dependency security
+        run: npm audit --audit-level=high
+
+      - name: Verify package inputs
+        run: npm run package:preflight
+
+      - name: Type-check renderer and main process
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run integration fixture tests
+        run: npm run test:integration
+
+      - name: Build production renderer and main process
+        run: npm run build
+
+      - name: Build unpacked Windows package
+        run: npm run pack
+
+      - name: Verify packaged runtime resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appPath = 'release\win-unpacked\RAS WebScraper.exe'
+          $scriptsPath = 'release\win-unpacked\resources\scripts'
+          $expectedFiles = @('local_enrich.py', 'requirements-local-enrichment.txt')
+
+          if (-not (Test-Path -LiteralPath $appPath)) {
+            throw "Expected packaged application was not created: $appPath"
+          }
+          if (-not (Test-Path -LiteralPath $scriptsPath)) {
+            throw "Expected packaged runtime script directory was not created: $scriptsPath"
+          }
+
+          $actualFiles = @(Get-ChildItem -LiteralPath $scriptsPath -File -Recurse | ForEach-Object {
+            $_.FullName.Substring((Resolve-Path -LiteralPath $scriptsPath).Path.Length).TrimStart('\')
+          })
+          $difference = Compare-Object -ReferenceObject $expectedFiles -DifferenceObject $actualFiles
+          if ($difference) {
+            throw "Unexpected packaged runtime scripts: $($difference | Out-String)"
+          }

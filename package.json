@@ -11,12 +11,21 @@
     "build": "npm run build:renderer && npm run build:main",
     "build:renderer": "vite build",
     "build:main": "tsc -p tsconfig.node.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "test": "vitest run --config vitest.config.ts",
+    "test:unit": "vitest run --config vitest.config.ts tests/unit",
+    "test:integration": "vitest run --config vitest.config.ts tests/integration",
     "qa:sites": "npm run build && node scripts/site-qa.js",
     "qa:dedupe": "npm run build && node scripts/site-dedupe-qa.js",
     "qa:sessions": "npm run build && node scripts/session-qa.js",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
-    "dist:win": "npm run build && electron-builder --win",
+    "package:preflight": "node scripts/package-preflight.cjs",
+    "pack": "npm run package:preflight && npm run build && electron-builder --dir",
+    "dist": "npm run package:preflight && npm run build && electron-builder",
+    "dist:win": "npm run package:preflight && npm run build && electron-builder --win",
+    "release:preflight": "node scripts/release-preflight.cjs",
+    "release:win": "npm run release:preflight && npm run package:preflight && npm run build && electron-builder --win --publish never -c.forceCodeSigning=true -c.win.signAndEditExecutable=true",
+    "release:checksums": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File scripts/write-release-checksums.ps1",
+    "release:verify": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-release.ps1",
     "preview": "vite preview",
     "start": "electron dist-electron/main/main.js"
   },
@@ -46,11 +55,12 @@
         "to": "RELEASE_NOTES.md"
       },
       {
-        "from": "scripts",
-        "to": "scripts",
-        "filter": [
-          "**/*"
-        ]
+        "from": "scripts/local_enrich.py",
+        "to": "scripts/local_enrich.py"
+      },
+      {
+        "from": "scripts/requirements-local-enrichment.txt",
+        "to": "scripts/requirements-local-enrichment.txt"
       }
     ],
     "asar": true,
@@ -104,6 +114,11 @@
     "electron-builder": "^26.8.1",
     "typescript": "^6.0.2",
     "vite": "^8.0.8",
+    "vitest": "^4.1.10",
     "wait-on": "^9.0.5"
+  },
+  "overrides": {
+    "tmp": "0.2.7",
+    "ws": "8.21.0"
   }
 }

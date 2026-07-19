@@ -4,6 +4,7 @@ dist-electron
 output
 qa-output
 qa-reports
+qa-package/
 release
 release*/
 tmp-repro-speed/

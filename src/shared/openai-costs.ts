@@ -1,3 +1,5 @@
+import type { PricingEstimateStatus } from "./types";
+
 // Verified against OpenAI pricing/model docs on 2026-04-11.
 
 export const OPENAI_IMAGE_MODEL = "gpt-5-mini";
@@ -9,6 +11,34 @@ export const OPENAI_TAG_MAX_OUTPUT_TOKENS = 120;
 export const OPENAI_SUMMARY_MAX_OUTPUT_TOKENS = 160;
 
 export const OPENAI_PRICING_VERIFIED_ON = "2026-04-11";
+/** Estimates become advisory after this age and are withheld after the second threshold. */
+export const OPENAI_PRICING_STALE_AFTER_DAYS = 90;
+export const OPENAI_PRICING_UNAVAILABLE_AFTER_DAYS = 365;
+
+export interface OpenAiPricingStatus {
+  status: PricingEstimateStatus;
+  verifiedOn: string;
+  ageDays?: number;
+}
+
+export function getOpenAiPricingStatus(
+  asOf: Date = new Date(),
+  verifiedOn: string = OPENAI_PRICING_VERIFIED_ON
+): OpenAiPricingStatus {
+  const verificationTime = Date.parse(`${verifiedOn}T00:00:00.000Z`);
+  const asOfTime = asOf.getTime();
+  if (!Number.isFinite(verificationTime) || !Number.isFinite(asOfTime) || asOfTime < verificationTime) {
+    return { status: "unavailable", verifiedOn };
+  }
+  const ageDays = Math.floor((asOfTime - verificationTime) / 86_400_000);
+  if (ageDays > OPENAI_PRICING_UNAVAILABLE_AFTER_DAYS) {
+    return { status: "unavailable", verifiedOn, ageDays };
+  }
+  if (ageDays > OPENAI_PRICING_STALE_AFTER_DAYS) {
+    return { status: "stale", verifiedOn, ageDays };
+  }
+  return { status: "current", verifiedOn, ageDays };
+}
 
 export const OPENAI_PRICING = {
   image: {

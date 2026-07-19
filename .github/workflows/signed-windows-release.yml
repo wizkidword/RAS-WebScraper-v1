@@ -1,0 +1,87 @@
+name: Signed Windows Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signed-windows-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build signed Windows release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    environment:
+      name: production
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Verify release tag and signing credentials
+        run: npm run release:preflight
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Verify dependency security
+        run: npm audit --audit-level=high
+
+      - name: Run verification suite
+        run: npm run typecheck && npm test && npm run package:preflight
+
+      - name: Build signed Windows installers
+        run: npm run release:win
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+
+      - name: Generate SHA-256 checksums
+        run: npm run release:checksums
+
+      - name: Verify release signatures and checksums
+        run: npm run release:verify
+
+      - name: Create or update draft GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existingDraft = gh release view $env:RELEASE_TAG --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($existingDraft.Trim() -ne 'true') {
+              throw "Refusing to overwrite an already published release: $env:RELEASE_TAG"
+            }
+            gh release upload $env:RELEASE_TAG release/*.exe release/SHA256SUMS.txt --clobber
+            exit $LASTEXITCODE
+          }
+
+          gh release create $env:RELEASE_TAG release/*.exe release/SHA256SUMS.txt --draft --title $env:RELEASE_TAG --generate-notes
