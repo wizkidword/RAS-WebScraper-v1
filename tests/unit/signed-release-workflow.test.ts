@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 describe("signed Windows release workflow", () => {
   it("keeps signing, checksum, and draft-release guards in the production workflow", async () => {
-    const workflow = await readFile(".github/workflows/signed-windows-release.yml", "utf8");
+    const workflow = (await readFile(".github/workflows/signed-windows-release.yml", "utf8")).replace(/\r\n/g, "\n");
     const packageJson = JSON.parse(await readFile("package.json", "utf8")) as {
       scripts: Record<string, string>;
     };
